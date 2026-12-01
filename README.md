@@ -1,6 +1,6 @@
 # vscpl2drv-variable
 
-<img src="https://vscp.org/images/logo.png" width="100">
+<img src="./logo.png" width="100">
 
     Available for: Linux, Windows
     Driver Linux: vscpl2drv-variable.so
