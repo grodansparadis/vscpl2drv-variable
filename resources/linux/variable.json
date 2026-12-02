@@ -1,0 +1,82 @@
+{
+  "debug" : false,
+  "max-queue-size" : 32000,
+  "name" : "variables",
+  "persistence-path" : "/var/lib/vscp/vscpl2drv-variable/variables.json",
+  "save-interval" : 600,
+  "heartbeat-interval" : 60,
+  "mdf-url" : "",
+  "mdf-path" : "",
+  "register-base" : 0,
+  "websocket" : {
+    "enable" : false,
+    "url" : "ws://127.0.0.1:8885",
+    "path" : "/variables",
+    "token" : "",
+    "tls" : {
+      "certificate" : "/etc/vscp/certs/cert.pem",
+      "key" : "/etc/vscp/certs/key.pem",
+      "ca" : ""
+    }
+  },
+  "variables" : [
+    {
+      "name" : "outdoor_temperature",
+      "type" : "float",
+      "persistent" : true,
+      "default" : 0,
+      "unit" : "°C",
+      "description" : "Outdoor temperature",
+      "source" : {
+        "class" : 10,
+        "type" : 6,
+        "guid" : "FF:FF:FF:FF:FF:FF:FF:FE:*:*:*:*:*:*:*:*",
+        "sensor-index" : 0,
+        "unit" : 1
+      }
+    },
+    {
+      "name" : "outdoor_temperature_hour_mean",
+      "type" : "float",
+      "persistent" : true,
+      "description" : "Hourly mean of the outdoor temperature",
+      "aggregate" : { "variable" : "outdoor_temperature", "function" : "mean", "period" : "1h" }
+    },
+    {
+      "name" : "outdoor_temperature_day_max",
+      "type" : "float",
+      "persistent" : true,
+      "description" : "Highest hourly mean of the day",
+      "aggregate" : { "variable" : "outdoor_temperature_hour_mean", "function" : "max", "period" : "1d" }
+    },
+    {
+      "name" : "hall_light",
+      "type" : "bool",
+      "description" : "Hall light on/off",
+      "source" : [
+        { "class" : 20, "type" : 3, "zone" : 1, "subzone" : 2, "value" : true },
+        { "class" : 20, "type" : 4, "zone" : 1, "subzone" : 2, "value" : false }
+      ]
+    },
+    {
+      "name" : "setpoint",
+      "type" : "int16_t",
+      "access" : "rw",
+      "persistent" : true,
+      "default" : 21,
+      "unit" : "°C",
+      "description" : "Set point other nodes can read and write"
+    }
+  ],
+  "logging" : {
+    "console-enable-log" : false,
+    "console-log-level" : "info",
+    "console-pattern" : "[vscpl2drv-variable %c] [%^%l%$] %v",
+    "file-enable-log" : true,
+    "file-log-level" : "info",
+    "file-pattern" : "[vscpl2drv-variable %c] [%^%l%$] %v",
+    "file-path" : "/var/log/vscp/vscpl2drv-variable.log",
+    "file-max-size" : 5242880,
+    "file-max-files" : 7
+  }
+}
