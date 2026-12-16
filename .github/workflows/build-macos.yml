@@ -11,42 +11,44 @@ concurrency:
 
 jobs:
   macos:
-    name: macOS arm64
+    name: macOS (Apple silicon and Intel)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install dependencies
-        run: brew install openssl@3 expat pandoc
-
+      # One universal library for arm64 and x86_64. spdlog, nlohmann/json and
+      # the VSCP headers are fetched by CMake.
       - name: Configure
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3) \
-            -DCMAKE_PREFIX_PATH=$(brew --prefix expat)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Install
+      - name: Test
         run: |
-          cmake --install build --prefix "${{ github.workspace }}/staging"
-          find "${{ github.workspace }}/staging" -type f
-          tar -C "${{ github.workspace }}/staging" -czf "${{ github.workspace }}/vscpl2drv-variable-macos-arm64.tar.gz" .
+          lipo -info build/libvscpl2drv-variable.dylib
+          ctest --test-dir build --output-on-failure
+
+      - name: Package
+        working-directory: build
+        run: |
+          cpack -G TGZ
+          for f in *.tar.gz; do mv "$f" "${f%.tar.gz}-macos.tar.gz"; done
+          ls -l *.tar.gz
 
       - name: Write SHA256SUMS
         id: sha256sums
         continue-on-error: true
         shell: bash
         run: |
-          bash "${GITHUB_WORKSPACE//\\//}/.github/scripts/write-sha256sums.sh" "SHA256SUMS-vscpl2drv-variable-macos-arm64" <<'SHA256SUMS_PATTERNS'
-          vscpl2drv-variable-macos-arm64.tar.gz
+          bash "${GITHUB_WORKSPACE}/.github/scripts/write-sha256sums.sh" "SHA256SUMS-vscpl2drv-variable-macos" <<'SHA256SUMS_PATTERNS'
+          build/*-macos.tar.gz
           SHA256SUMS_PATTERNS
 
       - uses: actions/upload-artifact@v7
         with:
-          name: vscpl2drv-variable-macos-arm64
+          name: vscpl2drv-variable-macos
           path: |
-            vscpl2drv-variable-macos-arm64.tar.gz
+            build/*-macos.tar.gz
             ${{ steps.sha256sums.outputs.file }}
           if-no-files-found: error

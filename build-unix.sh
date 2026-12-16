@@ -1,5 +1,5 @@
 #!/bin/bash
-# Linux/macOS build script for vscpl2drv-variable
+# Linux build script for vscpl2drv-variable
 
 mkdir -p build
 cd build

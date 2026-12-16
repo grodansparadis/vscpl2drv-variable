@@ -44,7 +44,7 @@
 
 #include <vscp-class.h>
 #include <vscp-type.h>
-#include <vscphelper.h>
+#include "measurement.h"
 
 using json = nlohmann::json;
 
@@ -286,67 +286,11 @@ dataOffset(const vscpEvent *pev)
   return 0;
 }
 
-// Measurement value of an event. Adds the floating point classes the
-// VSCP helper does not handle.
+// The measurement in an event (every measurement class and coding)
 static bool
-measurementValue(const vscpEvent *pev, double &value)
+measurementOf(const vscpEvent *pev, measurement &m)
 {
-  if (vscp_getMeasurementAsDouble(&value, pev)) {
-    return true;
-  }
-
-  if (nullptr == pev->pdata) {
-    return false;
-  }
-
-  size_t off = dataOffset(pev);
-
-  // CLASS1.MEASUREMENT32 / CLASS2.LEVEL1.MEASUREMENT32: float, MSB first
-  if (((VSCP_CLASS1_MEASUREMENT32 == pev->vscp_class) || (VSCP_CLASS2_LEVEL1_MEASUREMENT32 == pev->vscp_class)) &&
-      (pev->sizeData >= off + 4)) {
-    uint32_t raw = 0;
-    for (size_t i = 0; i < 4; i++) {
-      raw = (raw << 8) | pev->pdata[off + i];
-    }
-    float f;
-    memcpy(&f, &raw, sizeof(f));
-    value = f;
-    return !std::isnan(value);
-  }
-
-  // CLASS2.LEVEL1.MEASUREMENT64: double, MSB first
-  if ((VSCP_CLASS2_LEVEL1_MEASUREMENT64 == pev->vscp_class) && (pev->sizeData >= off + 8)) {
-    uint64_t raw = 0;
-    for (size_t i = 0; i < 8; i++) {
-      raw = (raw << 8) | pev->pdata[off + i];
-    }
-    memcpy(&value, &raw, sizeof(value));
-    return !std::isnan(value);
-  }
-
-  return false;
-}
-
-// The classes measurementValue() reads
-static bool
-isMeasurementClass(uint16_t vscpClass)
-{
-  switch (vscpClass) {
-    case VSCP_CLASS1_MEASUREMENT:
-    case VSCP_CLASS1_DATA:
-    case VSCP_CLASS1_MEASUREMENT64:
-    case VSCP_CLASS1_MEASUREZONE:
-    case VSCP_CLASS1_MEASUREMENT32:
-    case VSCP_CLASS1_SETVALUEZONE:
-    case VSCP_CLASS2_LEVEL1_MEASUREMENT:
-    case VSCP_CLASS2_LEVEL1_MEASUREMENT64:
-    case VSCP_CLASS2_LEVEL1_MEASUREMENT32:
-    case VSCP_CLASS2_MEASUREMENT_STR:
-    case VSCP_CLASS2_MEASUREMENT_FLOAT:
-      return true;
-    default:
-      return false;
-  }
+  return decodeMeasurement(pev->vscp_class, pev->vscp_type, pev->pdata, pev->pdata ? pev->sizeData : 0, m);
 }
 
 static int64_t
@@ -942,11 +886,15 @@ VariableStore::sourceMatches(const EventSource &src, const vscpEvent *pev) const
   }
 
   int index, zone, subzone, unit;
+  measurement m;
   if (isMeasurementClass(pev->vscp_class)) {
-    index   = vscp_getMeasurementSensorIndex(pev);
-    zone    = vscp_getMeasurementZone(pev);
-    subzone = vscp_getMeasurementSubZone(pev);
-    unit    = vscp_getMeasurementUnit(pev);
+    if (!measurementOf(pev, m)) {
+      return false;
+    }
+    index   = m.sensorIndex;
+    zone    = m.bZone ? m.zone : 0;
+    subzone = m.bZone ? m.subzone : 0;
+    unit    = m.unit;
   }
   else {
     // Most other events have index, zone and subzone in the first bytes
@@ -1004,7 +952,9 @@ VariableStore::handleEvent(const vscpEvent *pev, int64_t now)
       }
       else {
         if (!triedValue) {
-          haveValue  = measurementValue(pev, measured);
+          measurement m;
+          haveValue  = measurementOf(pev, m);
+          measured   = m.value;
           triedValue = true;
         }
         if (!haveValue || !v.setDouble(measured * src.factor + src.offset)) {

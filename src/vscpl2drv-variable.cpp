@@ -1,334 +1,185 @@
-// vscpl2drv-variable.cpp : Defines the initialization routines for the
-// DLL/shared object.
+// vscpl2drv-variable.cpp
 //
-// This program is free software; you can redistribute it and/or
-// modify it under the terms of the GNU Lesser General Public License
-// as published by the Free Software Foundation; either version
-// 2 of the License, or (at your option) any later version.
+// The VSCP Level II driver interface of the variable driver.
 //
-// This file is part of the VSCP (http://www.vscp.org)
+// The MIT License (MIT)
 //
-// Copyright (C) 2000-2026 Ake Hedman  and contributors,
-// the VSCP Project, <akhe@vscp.org>
+// Copyright (C) 2000-2026 Ake Hedman and contributors, the VSCP project
+// <info@vscp.org>
 //
-// This file is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
 //
-// You should have received a copy of the GNU Lesser General Public License
-// along with this file see the file COPYING.  If not, write to
-// the Free Software Foundation, 59 Temple Place - Suite 330,
-// Boston, MA 02111-1307, USA.
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
 //
-
-#ifdef __GNUG__
-// #pragma implementation
-#endif
-
-#ifdef WIN32
-#include "pch.h"
-#endif
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
 
 #include <map>
+#include <mutex>
 #include <string>
 
-#include <pthread.h>
-#include <semaphore.h>
-#include <stdio.h>
-#include <stdlib.h>
-
+#include <canal.h>
 #include <vscp.h>
-#include <vscphelper.h>
 
 #include "variable.h"
 #include "version.h"
-#include "vscpl2drv-variable.h"
 
-#ifdef WIN32
+#ifdef _WIN32
+#define DRV_EXPORT extern "C" __declspec(dllexport)
 #else
-void
-_init() __attribute__((constructor));
-void
-_fini() __attribute__((destructor));
+#define DRV_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
-// This map holds driver handles/objects
+#define VSCP_DLL_VENDOR "the VSCP Project, Sweden, https://www.vscp.org"
+
+// Handles start here, so 0 is never a valid handle
+#define HANDLE_BASE 1681
+
+static std::mutex g_mapMutex;
 static std::map<long, CVariableDrv *> g_ifMap;
 
-// Mutex for the map object
-static pthread_mutex_t g_mapMutex;
-
-////////////////////////////////////////////////////////////////////////////
-// DLL constructor
-//
-
-void
-_init()
+static long
+addDriverObject(CVariableDrv *pObj)
 {
-  pthread_mutex_init(&g_mapMutex, NULL);
-}
-
-////////////////////////////////////////////////////////////////////////////
-// DLL destructor
-//
-
-void
-_fini()
-{
-  // If empty - nothing to do
-  if (g_ifMap.empty())
-    return;
-
-  // Remove orphan objects
-  LOCK_MUTEX(g_mapMutex);
-
-  for (std::map<long, CVariableDrv *>::iterator it = g_ifMap.begin(); it != g_ifMap.end(); ++it) {
-
-    CVariableDrv *pif = it->second;
-    if (NULL != pif) {
-      delete pif;
-      pif = NULL;
-    }
-  }
-
-  g_ifMap.clear(); // Remove all items
-
-  UNLOCK_MUTEX(g_mapMutex);
-  pthread_mutex_destroy(&g_mapMutex);
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// addDriverObject
-//
-
-long
-addDriverObject(CVariableDrv *pif)
-{
-  std::map<long, CVariableDrv *>::iterator it;
-  long h = 0;
-
-  LOCK_MUTEX(g_mapMutex);
-
-  // Find free handle
-  while (true) {
-    if (g_ifMap.end() == (it = g_ifMap.find(h)))
-      break;
+  std::lock_guard<std::mutex> lock(g_mapMutex);
+  long h = HANDLE_BASE;
+  while (g_ifMap.count(h)) {
     h++;
   }
-
-  g_ifMap[h] = pif;
-  h += 1681;
-
-  UNLOCK_MUTEX(g_mapMutex);
-
+  g_ifMap[h] = pObj;
   return h;
 }
 
-///////////////////////////////////////////////////////////////////////////////
-// getDriverObject
-//
-
-CVariableDrv *
+static CVariableDrv *
 getDriverObject(long h)
 {
-  std::map<long, CVariableDrv *>::iterator it;
-  long idx = h - 1681;
-
-  // Check if valid handle
-  if (idx < 0) {
-    return NULL;
-  }
-
-  it = g_ifMap.find(idx);
-  if (it != g_ifMap.end()) {
-    return it->second;
-  }
-
-  return NULL;
+  std::lock_guard<std::mutex> lock(g_mapMutex);
+  auto it = g_ifMap.find(h);
+  return (it == g_ifMap.end()) ? nullptr : it->second;
 }
 
-///////////////////////////////////////////////////////////////////////////////
-// removeDriverObject
-//
-
-void
+static CVariableDrv *
 removeDriverObject(long h)
 {
-  std::map<long, CVariableDrv *>::iterator it;
-  long idx = h - 1681;
-
-  // Check if valid handle
-  if (idx < 0) {
-    return;
+  std::lock_guard<std::mutex> lock(g_mapMutex);
+  auto it = g_ifMap.find(h);
+  if (it == g_ifMap.end()) {
+    return nullptr;
   }
-
-  LOCK_MUTEX(g_mapMutex);
-  it = g_ifMap.find(idx);
-  if (it != g_ifMap.end()) {
-    CVariableDrv *pObj = it->second;
-    if (NULL != pObj) {
-      delete pObj;
-      pObj = NULL;
-    }
-    g_ifMap.erase(it);
-  }
-  UNLOCK_MUTEX(g_mapMutex);
+  CVariableDrv *pObj = it->second;
+  g_ifMap.erase(it);
+  return pObj;
 }
-
-///////////////////////////////////////////////////////////////////////////////
-//                      V S C P   D R I V E R -  A P I
-///////////////////////////////////////////////////////////////////////////////
 
 ///////////////////////////////////////////////////////////////////////////////
 // VSCPOpen
 //
-
-extern "C" long
-VSCPOpen(const char *pPathConfig, const char *pguid)
-{
-  long h = 0;
-
-  CVariableDrv *pdrvObj = new CVariableDrv();
-  if (NULL != pdrvObj) {
-
-    std::string path = pPathConfig;
-    if (path.length() && (VSCP_ERROR_SUCCESS == pdrvObj->open(path, (const uint8_t *) pguid))) {
-
-      if (!(h = addDriverObject(pdrvObj))) {
-        delete pdrvObj;
-      }
-    }
-    else {
-      delete pdrvObj;
-    }
-  }
-
-  return h;
-}
-
-///////////////////////////////////////////////////////////////////////////////
-//  VSCPClose
+// pPathConfig: path to the JSON configuration file (or the JSON itself)
+// pguid: the driver's GUID, 16 bytes
 //
 
-extern "C" int
-VSCPClose(long handle)
+DRV_EXPORT long
+VSCPOpen(const char *pPathConfig, const char *pguid)
 {
-  CVariableDrv *pdrvObj = getDriverObject(handle);
-  if (NULL == pdrvObj) {
+  if (nullptr == pPathConfig) {
     return 0;
   }
 
-  pdrvObj->close();
-  removeDriverObject(handle);
+  CVariableDrv *pObj = new CVariableDrv();
+  if (VSCP_ERROR_SUCCESS != pObj->open(pPathConfig, reinterpret_cast<const uint8_t *>(pguid))) {
+    delete pObj;
+    return 0;
+  }
 
-  return CANAL_ERROR_SUCCESS;
+  return addDriverObject(pObj);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-//  VSCPWrite
+// VSCPClose
 //
 
-extern "C" int
-VSCPWrite(long handle, const vscpEvent *pEvent, unsigned long timeout)
+DRV_EXPORT int
+VSCPClose(long handle)
 {
-  CVariableDrv *pdrvObj = getDriverObject(handle);
-  if (NULL == pdrvObj) {
-    return CANAL_ERROR_MEMORY;
-  }
-
-  // Copy event
-  vscpEvent *pEventCopy = new vscpEvent;
-  if (NULL == pEventCopy) {
-    return CANAL_ERROR_MEMORY;
-  }
-
-  // Make copy of event
-  vscp_copyEvent(pEventCopy, pEvent);
-
-  // Let driver own copy (driver will free it)
-  if (VSCP_ERROR_SUCCESS != pdrvObj->addEvent2SendQueue(pEventCopy)) {
-    vscp_deleteEvent_v2(&pEventCopy);
-    return CANAL_ERROR_FIFO_FULL;
-  }
-
-  return CANAL_ERROR_SUCCESS;
-}
-
-///////////////////////////////////////////////////////////////////////////////
-//  VSCPRead
-//
-
-extern "C" int
-VSCPRead(long handle, vscpEvent *pEvent, unsigned long timeout)
-{
-  int rv = 0;
-
-  // Check pointer
-  if (NULL == pEvent) {
+  CVariableDrv *pObj = removeDriverObject(handle);
+  if (nullptr == pObj) {
     return CANAL_ERROR_PARAMETER;
   }
-
-  CVariableDrv *pdrvObj = getDriverObject(handle);
-  if (NULL == pdrvObj) {
-    return CANAL_ERROR_MEMORY;
-  }
-
-  if (-1 == (rv = vscp_sem_wait(&pdrvObj->m_semReceiveQueue, timeout))) {
-    if (ETIMEDOUT == errno) {
-      return CANAL_ERROR_TIMEOUT;
-    }
-    else if (EINTR == errno) {
-      spdlog::error("[vscpl2drv-variable] Interrupted by a signal handler");
-      return CANAL_ERROR_INTERNAL;
-    }
-    else if (EINVAL == errno) {
-      spdlog::error("[vscpl2drv-variable] Invalid semaphore (timeout)");
-      return CANAL_ERROR_INTERNAL;
-    }
-    else if (EAGAIN == errno) {
-      spdlog::error("[vscpl2drv-variable] Blocking error");
-      return CANAL_ERROR_INTERNAL;
-    }
-    else {
-      spdlog::error("[vscpl2drv-variable] Unknown error");
-      return CANAL_ERROR_INTERNAL;
-    }
-  }
-
-  pthread_mutex_lock(&pdrvObj->m_mutexReceiveQueue);
-  vscpEvent *pLocalEvent = pdrvObj->m_receiveQueue.front();
-  pdrvObj->m_receiveQueue.pop_front();
-  pthread_mutex_unlock(&pdrvObj->m_mutexReceiveQueue);
-  if (NULL == pLocalEvent) {
-    return CANAL_ERROR_MEMORY;
-  }
-
-  vscp_copyEvent(pEvent, pLocalEvent);
-  vscp_deleteEvent_v2(&pLocalEvent);
-
+  pObj->close();
+  delete pObj;
   return CANAL_ERROR_SUCCESS;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// VSCPWrite
+//
+
+DRV_EXPORT int
+VSCPWrite(long handle, const vscpEvent *pEvent, unsigned long timeout)
+{
+  (void) timeout;
+  CVariableDrv *pObj = getDriverObject(handle);
+  if (nullptr == pObj) {
+    return CANAL_ERROR_PARAMETER;
+  }
+  if (nullptr == pEvent) {
+    return CANAL_ERROR_PARAMETER;
+  }
+  pObj->eventFromHost(pEvent);
+  return CANAL_ERROR_SUCCESS;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// VSCPRead
+//
+// The event's pdata is allocated with new[]: the caller deletes it.
+//
+
+DRV_EXPORT int
+VSCPRead(long handle, vscpEvent *pEvent, unsigned long timeout)
+{
+  if (nullptr == pEvent) {
+    return CANAL_ERROR_PARAMETER;
+  }
+  CVariableDrv *pObj = getDriverObject(handle);
+  if (nullptr == pObj) {
+    return CANAL_ERROR_PARAMETER;
+  }
+  return pObj->readEvent(pEvent, timeout);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // VSCPGetVersion
 //
+// major << 24 | minor << 16 | release << 8 | build. The year is given as two
+// digits (2026.12.1 is 26.12.1.0), so the value fits in 32 bits.
+//
 
-extern "C" unsigned long
+DRV_EXPORT unsigned long
 VSCPGetVersion(void)
 {
-  unsigned long ver = (MAKE_VSCPL2DRV_VARIABLE_VERSION(VSCPL2DRV_VARIABLE_MAJOR_VERSION,
-                                                       VSCPL2DRV_VARIABLE_MINOR_VERSION,
-                                                       VSCPL2DRV_VARIABLE_PATCH_VERSION)
-                       << 8);
-  return ver;
+  return (static_cast<unsigned long>(VSCPL2DRV_VARIABLE_MAJOR_VERSION % 100) << 24) |
+         (static_cast<unsigned long>(VSCPL2DRV_VARIABLE_MINOR_VERSION & 0xFF) << 16) |
+         (static_cast<unsigned long>(VSCPL2DRV_VARIABLE_PATCH_VERSION & 0xFF) << 8);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // VSCPGetVendorString
 //
 
-extern "C" const char *
+DRV_EXPORT const char *
 VSCPGetVendorString(void)
 {
   return VSCP_DLL_VENDOR;

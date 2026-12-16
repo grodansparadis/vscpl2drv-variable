@@ -7,6 +7,13 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Reports: a variable can be sent as a measurement event of the node, at an interval and/or when it changes (with a minimum interval), with the class (CLASS1.MEASUREMENT and X1-X4, MEASUREMENT64/32, the zone classes, CLASS1.DATA, CLASS2.MEASUREMENT_STR and MEASUREMENT_FLOAT), type, sensor index, unit, zone and coding (float, normalized, integer, string) set in the configuration, a max-age and a priority.
+- Measurements of every class and coding are read (also normalized and string values, the X1-X4 classes and the Level II classes).
+- No VSCP helper library, OpenSSL, expat or pthreads needed: the websocket TLS is mongoose's own (two-way TLS with tls.ca still works). The vscp submodule is removed; CMake fetches the VSCP headers at a fixed version.
+- Builds and tests for the Raspberry Pi (arm64, armhf) in the CI, a PDF manual, and a manual with docsify on GitHub Pages.
+- save-interval and heartbeat-interval also take times like "10m". On Windows the default persistence file is C:/ProgramData/vscp/vscpl2drv-variable/variables.json.
+- test-variable tests the driver through the driver API as a node.
+
 - The driver: typed variables (bool, 8/16/32/64-bit signed and unsigned integers, float, double) updated from VSCP events, aggregate variables (mean, median, standard deviation, sum, min, max, count over a period), persistent variables, a Level II register space with the VSCP standard registers, an in-memory MDF, who is there / event interest / embedded MDF responses and a Level II heartbeat
 - Optional websocket interface (ws:// or wss://, optional token) to list, get and set variables and get the MDF with JSON messages
 - Websocket subscriptions: clients subscribe to some or all variables and get updates pushed (on change, or on every update)

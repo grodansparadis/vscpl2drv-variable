@@ -199,12 +199,11 @@ WsServer::start(const WsConfig &cfg, VariableStore *store, std::string &err)
   m_sessions.clear();
   m_subscribers = 0;
   m_pending.clear();
-  m_store->setChangeListener([this](const Variable &var, bool changed) { onUpdate(var, changed); });
 
   if (m_cfg.token.empty()) {
     std::string host = url.substr(url.find("://") + 3);
     if ((0 != host.rfind("127.", 0)) && (0 != host.rfind("localhost", 0)) && (0 != host.rfind("[::1]", 0))) {
-      spdlog::warn("[vscpl2drv-variable] The websocket interface on {} has no token: anyone who can reach it "
+      spdlog::warn("The websocket interface on {} has no token: anyone who can reach it "
                    "can read all variables and write the \"rw\" ones.",
                    m_cfg.url);
     }
@@ -214,7 +213,7 @@ WsServer::start(const WsConfig &cfg, VariableStore *store, std::string &err)
   m_quit   = false;
   m_thread = std::thread(&WsServer::run, this);
 
-  spdlog::info("[vscpl2drv-variable] Websocket interface listening on {}{}", m_cfg.url, m_cfg.path);
+  spdlog::info("Websocket interface listening on {}{}", m_cfg.url, m_cfg.path);
   return true;
 }
 
@@ -225,9 +224,7 @@ WsServer::stop()
     return;
   }
 
-  // No more updates from the store
-  m_store->setChangeListener(nullptr);
-
+  // The driver no longer passes updates on (it calls onUpdate only while the server runs)
   m_quit = true;
   if (m_thread.joinable()) {
     m_thread.join();
@@ -241,7 +238,7 @@ WsServer::stop()
   delete m_mgr;
   m_mgr = nullptr;
 
-  spdlog::info("[vscpl2drv-variable] Websocket interface stopped.");
+  spdlog::info("Websocket interface stopped.");
 }
 
 void
@@ -293,7 +290,7 @@ WsServer::deliverUpdates()
   }
 
   if (dropped) {
-    spdlog::warn("[vscpl2drv-variable] Websocket: {} variable updates were dropped (too many waiting).", dropped);
+    spdlog::warn("Websocket: {} variable updates were dropped (too many waiting).", dropped);
   }
 
   for (const auto &upd : pending) {
@@ -399,7 +396,7 @@ WsServer::eventHandler(struct mg_connection *c, int ev, void *ev_data)
         break;
       }
       if (!self->authorized(ev_data)) {
-        spdlog::warn("[vscpl2drv-variable] Websocket client refused: wrong or missing token.");
+        spdlog::warn("Websocket client refused: wrong or missing token.");
         mg_http_reply(c, 401, "", "Unauthorized\n");
         break;
       }

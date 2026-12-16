@@ -22,6 +22,7 @@ The driver keeps a set of **variables**. Each variable holds one value, the late
 * A variable can be **persistent**: its value is saved when the driver is closed (and, if set, at an interval) and restored when it starts.
 * All variables are laid out in the **Level II register space** of the node the driver implements, so other nodes read them, and write the writable ones, with the standard Level II register read/write events, just as from any other Level II node. The VSCP **standard registers** are there too.
 * The node has an **in-memory MDF** that describes all variables (as registers and remote variables) and where they are located. Get it with the *get embedded MDF* event, or have the driver write it to a file.
+* A variable can be **reported**: sent as a measurement event of this node, at an interval or when it changes, with the class, type, sensor index, unit and coding set in the configuration.
 * An optional **websocket interface** lets other programs (a web page, a script) list the variables, fetch a value, write the writable ones and subscribe to have updates pushed to them, with JSON messages.
 
 # CONFIGURATION
@@ -145,6 +146,14 @@ Measurements are read from CLASS1.MEASUREMENT, CLASS1.DATA, CLASS1.MEASUREZONE, 
 
 Every value the source variable gets during the period is used, also when it is the same as before. Periods are aligned to UTC: a `"1h"` period runs from the start of an hour to the start of the next, a `"1d"` period from 00:00 to 00:00 UTC. When a period is done the result is written to the aggregate variable; a period without values leaves the variable as it was. The values of the running period are kept in memory only (only the median keeps the values themselves; the others keep running sums) and are lost if the driver is stopped.
 
+### Report
+
+```json
+"report" : { "class" : 10, "type" : 6, "sensor-index" : 1, "unit" : 1, "coding" : "normalized", "decimals" : 1, "interval" : "1h", "on-change" : false }
+```
+
+Sends the variable as a measurement event from the driver's GUID. `class`: 10-14, 15, 60-64, 65-69, 70-74, 85-89, 1040 or 1060 (default 10). `type`: the event's type (required). `sensor-index`, `unit`, `index`, `zone`, `subzone`: the event's. `coding` (`float`, `normalized`, `integer`, `string`) and `decimals` for the coded classes. `interval`: send this often; `on-change`: send when the value changes, at most each `min-interval`; one of them is needed. `max-age`: do not send a value older than this. `priority`: 0-7 (default 3).
+
 ## Register space
 
 Each variable is stored in register space **most significant byte first**, as the VSCP specification stores remote variables, in as many registers as its type takes (`bool` and 8-bit types 1, 16-bit 2, 32-bit and `float` 4, 64-bit and `double` 8). `float` and `double` are IEEE-754. A `bool` is 0 or 1. Registers without a variable read as 0. The register space is not paged (page 0).
@@ -210,7 +219,7 @@ The MDF is generated from the configuration. It is a Level 2 MDF with a register
 | `path` | Path clients connect to; other paths get 404. | `/variables` |
 | `token` | If set, clients must send it, as `Authorization: Bearer <token>` or, for web browsers that can not set headers, as `?token=<token>` in the URL. Wrong or missing token: 401. Max 255 characters. | none |
 | `tls.certificate`, `tls.key` | PEM certificate and private key, required for `wss://`. | |
-| `tls.ca` | If set, clients must have a certificate signed by this CA (two-way TLS). | |
+| `tls.ca` | If set, clients must have a certificate signed by this CA (two-way TLS): a client without one is refused. | |
 
 Without a token anyone who can reach the port can read all variables and write the `"rw"` ones, so the default only listens on 127.0.0.1, and the driver logs a warning when it listens elsewhere without a token. A token sent in the URL can end up in proxy and browser logs; use `wss://` when it crosses a network.
 
@@ -292,7 +301,7 @@ The file is written to a temporary file first and then renamed. Values of variab
 
 # SEE ALSO
 
-**vscpd**(8), **vscpl2drv-db**(1)
+**vscpd**(8), **vscpl2drv-table**(1). The manual: https://grodansparadis.github.io/vscpl2drv-variable/
 
 The source code: <https://github.com/grodansparadis/vscpl2drv-variable>
 

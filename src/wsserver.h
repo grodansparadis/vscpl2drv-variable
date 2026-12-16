@@ -69,6 +69,9 @@ struct WsConfig {
 class WsServer {
 
 public:
+  /// A variable was updated: push it to subscribers. The driver calls this from the store's change listener.
+  void onUpdate(const Variable &var, bool changed);
+
   WsServer() = default;
   ~WsServer();
 
@@ -102,7 +105,6 @@ private:
   void run();
 
   /// Store listener (any thread): queue the update and wake the server
-  void onUpdate(const Variable &var, bool changed);
 
   /// Server thread: push queued updates to the subscribed clients
   void deliverUpdates();
