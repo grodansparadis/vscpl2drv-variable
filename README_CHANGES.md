@@ -7,6 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- vscp library b77097bc: VSCP event dates read from JSON and XML were one month late, and the legacy JSON key `vscpObId` is read
 - Reports: a variable can be sent as a measurement event of the node, at an interval and/or when it changes (with a minimum interval), with the class (CLASS1.MEASUREMENT and X1-X4, MEASUREMENT64/32, the zone classes, CLASS1.DATA, CLASS2.MEASUREMENT_STR and MEASUREMENT_FLOAT), type, sensor index, unit, zone and coding (float, normalized, integer, string) set in the configuration, a max-age and a priority.
 - Measurements of every class and coding are read (also normalized and string values, the X1-X4 classes and the Level II classes).
 - No VSCP helper library, OpenSSL, expat or pthreads needed: the websocket TLS is mongoose's own (two-way TLS with tls.ca still works). The vscp submodule is removed; CMake fetches the VSCP headers at a fixed version.
