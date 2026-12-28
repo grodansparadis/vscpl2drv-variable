@@ -12,6 +12,8 @@
 
 <img src="./logo.png" width="100">
 
+**Documentation:** <https://grodansparadis.github.io/vscpl2drv-variable/>
+
   * **Available for**: Linux (also the Raspberry Pi, 32-bit and 64-bit), Windows and macOS
   * **Driver**: libvscpl2drv-variable.so (Linux), vscpl2drv-variable.dll (Windows), libvscpl2drv-variable.dylib (macOS)
 
