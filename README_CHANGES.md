@@ -7,6 +7,8 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+## v2026.12.8 - 2026-12-29
+
 - Variables of the types `string` (with a size), `date` and `time`, the remote variable types of the MDF that were missing
 - Clients can create variables (persistent or not, of any type) and delete the ones they created; persistent created variables are saved with their definition and created again at start
 - Users: with `path-users`, clients log in as a user of a users file in the format of the VSCP server drivers (the daemon's file can be used). New rights `variable-read`, `variable-write` and `variable-create` decide who may read, write and create/delete. Logins with JSON, text commands or HTTP basic auth; `remotes` limit where a user may log in from
