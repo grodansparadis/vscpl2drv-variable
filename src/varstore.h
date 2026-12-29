@@ -62,6 +62,23 @@ constexpr uint16_t MAX_REGISTER_READ = 508;
 /// Result of VariableStore::setValue
 enum class SetResult { Ok, NoSuchVariable, ReadOnly, InvalidValue };
 
+/// Result of VariableStore::create
+enum class CreateResult { Ok, InvalidName, Exists, InvalidType, InvalidSize, InvalidValue, NoRoom };
+
+/// Result of VariableStore::remove
+enum class RemoveResult { Ok, NoSuchVariable, Configured };
+
+/// A variable created at runtime (by a client), not by the configuration
+struct VariableSpec {
+  std::string name;
+  VarType type      = VarType::Double;
+  size_t stringSize = STRING_DEFAULT_SIZE; ///< Only for String
+  bool persistent   = false;
+  std::string description;
+  std::string unit;
+  std::optional<nlohmann::json> value; ///< Start value (else zero)
+};
+
 /// Statistics an aggregate variable can hold
 enum class AggFunction { Mean, Median, StdDev, Sum, Min, Max, Count };
 
@@ -133,6 +150,9 @@ struct Variable {
   std::vector<size_t> dependents; ///< Aggregate variables fed by this one
   uint64_t updates   = 0;         ///< Number of updates since start
   int64_t lastUpdate = 0;         ///< UTC seconds of the last update, 0 = never
+  int64_t lastChange = 0;         ///< UTC seconds of the last update that changed the value, 0 = never
+  bool created       = false;     ///< Created at runtime (can be deleted)
+  bool deleted       = false;     ///< Deleted (the slot is kept so indexes stay valid)
 
   size_t size() const { return value.size(); }
 };
@@ -158,6 +178,13 @@ struct NodeInfo {
 */
 using ChangeListener = std::function<void(const Variable &var, bool changed)>;
 
+/*!
+  Called after a variable is created (created true) or deleted (false) at
+  runtime. The store lock is held during the call: the listener must not
+  call the store.
+*/
+using StructureListener = std::function<void(const Variable &var, bool created)>;
+
 class VariableStore {
 
 public:
@@ -165,6 +192,9 @@ public:
 
   /// Set (or with nullptr remove) the change listener
   void setChangeListener(ChangeListener listener);
+
+  /// Set (or with nullptr remove) the create/delete listener
+  void setStructureListener(StructureListener listener);
 
   /*!
     Set up the variables from the "variables" array of the configuration
@@ -198,6 +228,23 @@ public:
     interface): only variables with access "rw" can be set.
   */
   SetResult setValueChecked(const std::string &name, const nlohmann::json &value, int64_t now);
+
+  /*!
+    Create a variable at runtime. It is writable ("rw"), has no event
+    source and is placed after the last variable in register space. A
+    persistent one is saved with its definition and created again when the
+    driver starts; the others are gone after a restart.
+    @param spec What to create
+    @param now UTC seconds
+    @return CreateResult::Ok or why it failed
+  */
+  CreateResult create(const VariableSpec &spec, int64_t now);
+
+  /*!
+    Delete a variable that was created at runtime. Variables of the
+    configuration can not be deleted.
+  */
+  RemoveResult remove(const std::string &name);
 
   /*!
     Update the variables that take their value from this event.
@@ -264,10 +311,12 @@ private:
   uint8_t readStdRegister(uint32_t address) const;
   void writeStdRegister(uint32_t address, uint8_t value, int64_t now);
   void resetToDefaultsLocked(int64_t now);
+  CreateResult createLocked(const VariableSpec &spec, int64_t now);
 
   mutable std::mutex m_mutex;
 
   ChangeListener m_listener;
+  StructureListener m_structureListener;
 
   std::vector<Variable> m_vars;
   std::map<std::string, size_t> m_byName;

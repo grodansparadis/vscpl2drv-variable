@@ -132,6 +132,15 @@ private:
 
   vscpvar::VariableStore m_store;
   vscpvar::WsConfig m_wsConfig;
+  vscpvar::TcpConfig m_tcpConfig;
+
+  /// Users that clients of the websocket and text interfaces log in as
+  /// ("path-users"; none: no login)
+  vscpvar::UserList m_users;
+  std::string m_pathUsers;
+
+  /// A persistent variable was created or deleted: save soon
+  std::atomic<bool> m_bSaveSoon{ false };
   vscpvar::WsServer m_ws;
   std::atomic<bool> m_bWsRunning;
 

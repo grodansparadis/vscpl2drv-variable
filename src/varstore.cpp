@@ -373,7 +373,7 @@ Aggregate::result() const
 ///////////////////////////////////////////////////////////////////////////////
 
 static bool
-parseSource(const json &j, VarType type, EventSource &src, std::string &err)
+parseSource(const json &j, const VarValue &proto, EventSource &src, std::string &err)
 {
   if (!j.is_object()) {
     err = "a source must be an object";
@@ -423,7 +423,7 @@ parseSource(const json &j, VarType type, EventSource &src, std::string &err)
   }
 
   if (j.contains("value")) {
-    VarValue test(type);
+    VarValue test = proto.blank();
     if (!test.setJson(j["value"])) {
       err = "source 'value' is not valid for the variable type";
       return false;
@@ -445,6 +445,12 @@ parseSource(const json &j, VarType type, EventSource &src, std::string &err)
       return false;
     }
     src.offset = j["offset"].get<double>();
+  }
+
+  if (!proto.isNumeric() && !src.constant) {
+    err = std::string("a ") + varTypeName(proto.type()) +
+          " variable can not take a measurement: give the source a 'value' to set";
+    return false;
   }
 
   return true;
@@ -501,8 +507,21 @@ VariableStore::configure(const json &config, std::string &err)
       err = prefix + "'type' is missing or unknown";
       return false;
     }
-    var.value        = VarValue(type);
-    var.defaultValue = VarValue(type);
+    size_t stringSize = STRING_DEFAULT_SIZE;
+    if (jv.contains("size")) {
+      if (VarType::String != type) {
+        err = prefix + "'size' is only for string variables";
+        return false;
+      }
+      if (!jv["size"].is_number_unsigned() || (jv["size"].get<uint64_t>() < 1) ||
+          (jv["size"].get<uint64_t>() > STRING_MAX_SIZE)) {
+        err = prefix + "'size' must be 1 to " + std::to_string(STRING_MAX_SIZE) + " (bytes)";
+        return false;
+      }
+      stringSize = jv["size"].get<size_t>();
+    }
+    var.value        = VarValue(type, stringSize);
+    var.defaultValue = VarValue(type, stringSize);
 
     if (jv.contains("default") && !var.defaultValue.setJson(jv["default"])) {
       err = prefix + "'default' is not valid for the type";
@@ -551,7 +570,7 @@ VariableStore::configure(const json &config, std::string &err)
       for (const auto &item : list) {
         EventSource src;
         std::string serr;
-        if (!parseSource(item, type, src, serr)) {
+        if (!parseSource(item, var.value, src, serr)) {
           err = prefix + serr;
           return false;
         }
@@ -567,6 +586,10 @@ VariableStore::configure(const json &config, std::string &err)
       }
       if (var.writable) {
         err = prefix + "an aggregate variable is read only (access \"r\")";
+        return false;
+      }
+      if (!var.value.isNumeric()) {
+        err = prefix + "an aggregate variable must have a numeric type";
         return false;
       }
       if (!ja.is_object()) {
@@ -651,6 +674,11 @@ VariableStore::configure(const json &config, std::string &err)
       err = "variable '" + m_vars[i].name + "': can not aggregate itself";
       return false;
     }
+    if (!m_vars[it->second].value.isNumeric()) {
+      err = "variable '" + m_vars[i].name + "': can not aggregate the " +
+            varTypeName(m_vars[it->second].value.type()) + " variable '" + agg.sourceName + "'";
+      return false;
+    }
     agg.sourceIndex = it->second;
     m_vars[it->second].dependents.push_back(i);
   }
@@ -679,6 +707,97 @@ VariableStore::setChangeListener(ChangeListener listener)
 }
 
 void
+VariableStore::setStructureListener(StructureListener listener)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_structureListener = std::move(listener);
+}
+
+CreateResult
+VariableStore::create(const VariableSpec &spec, int64_t now)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return createLocked(spec, now);
+}
+
+CreateResult
+VariableStore::createLocked(const VariableSpec &spec, int64_t now)
+{
+  if (!validName(spec.name)) {
+    return CreateResult::InvalidName;
+  }
+  if (m_byName.count(spec.name)) {
+    return CreateResult::Exists;
+  }
+  if ((VarType::String == spec.type) && ((spec.stringSize < 1) || (spec.stringSize > STRING_MAX_SIZE))) {
+    return CreateResult::InvalidSize;
+  }
+
+  Variable var;
+  var.name         = spec.name;
+  var.description  = spec.description;
+  var.unit         = spec.unit;
+  var.value        = VarValue(spec.type, spec.stringSize);
+  var.defaultValue = var.value;
+  var.writable     = true;
+  var.persistent   = spec.persistent;
+  var.created      = true;
+  if (spec.value) {
+    if (spec.value->is_null() || !var.value.setJson(*spec.value)) {
+      return CreateResult::InvalidValue;
+    }
+  }
+
+  // After the last variable (holes left by deleted ones are not reused)
+  uint64_t end = 0;
+  for (const auto &v : m_vars) {
+    if (!v.deleted) {
+      end = std::max<uint64_t>(end, static_cast<uint64_t>(v.offset) + v.size());
+    }
+  }
+  if (end + var.size() > STD_REG_AREA_START) {
+    return CreateResult::NoRoom;
+  }
+  var.offset = static_cast<uint32_t>(end);
+  if (spec.value) {
+    var.updates    = 1;
+    var.lastUpdate = now;
+    var.lastChange = now;
+  }
+
+  size_t index      = m_vars.size();
+  m_byName[var.name] = index;
+  m_byOffset[var.offset] = index;
+  m_vars.push_back(var);
+
+  if (m_structureListener) {
+    m_structureListener(m_vars[index], true);
+  }
+  return CreateResult::Ok;
+}
+
+RemoveResult
+VariableStore::remove(const std::string &name)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  auto it = m_byName.find(name);
+  if (it == m_byName.end()) {
+    return RemoveResult::NoSuchVariable;
+  }
+  Variable &var = m_vars[it->second];
+  if (!var.created) {
+    return RemoveResult::Configured;
+  }
+  m_byOffset.erase(var.offset);
+  m_byName.erase(it);
+  var.deleted = true;
+  if (m_structureListener) {
+    m_structureListener(var, false);
+  }
+  return RemoveResult::Ok;
+}
+
+void
 VariableStore::setNodeInfo(const NodeInfo &info)
 {
   std::lock_guard<std::mutex> lock(m_mutex);
@@ -696,7 +815,7 @@ size_t
 VariableStore::size() const
 {
   std::lock_guard<std::mutex> lock(m_mutex);
-  return m_vars.size();
+  return m_byName.size();
 }
 
 std::optional<Variable>
@@ -716,7 +835,9 @@ VariableStore::names() const
   std::lock_guard<std::mutex> lock(m_mutex);
   std::vector<std::string> list;
   for (const auto &v : m_vars) {
-    list.push_back(v.name);
+    if (!v.deleted) {
+      list.push_back(v.name);
+    }
   }
   return list;
 }
@@ -727,7 +848,9 @@ VariableStore::registerEnd() const
   std::lock_guard<std::mutex> lock(m_mutex);
   uint32_t end = 0;
   for (const auto &v : m_vars) {
-    end = std::max<uint32_t>(end, v.offset + static_cast<uint32_t>(v.size()));
+    if (!v.deleted) {
+      end = std::max<uint32_t>(end, v.offset + static_cast<uint32_t>(v.size()));
+    }
   }
   return end;
 }
@@ -754,6 +877,9 @@ VariableStore::commit(size_t index, const VarValue &newValue, int64_t now)
   var.value     = newValue;
   var.updates++;
   var.lastUpdate = now;
+  if (changed) {
+    var.lastChange = now;
+  }
 
   if (m_listener) {
     m_listener(var, changed);
@@ -769,7 +895,7 @@ VariableStore::commit(size_t index, const VarValue &newValue, int64_t now)
     else if (now >= agg.periodStart + agg.periodSec) {
       // The period ended without a tick (the sample belongs to a later one)
       if (agg.count) {
-        VarValue result(dv.value.type());
+        VarValue result = dv.value.blank();
         if (result.setDouble(agg.result())) {
           commit(d, result, agg.periodStart + agg.periodSec - 1);
         }
@@ -819,7 +945,7 @@ VariableStore::tick(int64_t now)
 
     // The period is done. An empty period leaves the value as it was.
     if (agg.count) {
-      VarValue result(var.value.type());
+      VarValue result = var.value.blank();
       if (result.setDouble(agg.result())) {
         // Time the result to the last second of its period so an aggregate
         // of this aggregate counts it in the right period
@@ -842,7 +968,7 @@ VariableStore::setValueChecked(const std::string &name, const json &value, int64
   if (!m_vars[it->second].writable) {
     return SetResult::ReadOnly;
   }
-  VarValue v(m_vars[it->second].value.type());
+  VarValue v = m_vars[it->second].value.blank();
   if (value.is_null() || !v.setJson(value)) {
     return SetResult::InvalidValue;
   }
@@ -858,7 +984,7 @@ VariableStore::setValue(const std::string &name, const json &value, int64_t now)
   if (it == m_byName.end()) {
     return false;
   }
-  VarValue v(m_vars[it->second].value.type());
+  VarValue v = m_vars[it->second].value.blank();
   if (!v.setJson(value)) {
     return false;
   }
@@ -944,7 +1070,7 @@ VariableStore::handleEvent(const vscpEvent *pev, int64_t now)
         continue;
       }
 
-      VarValue v(var.value.type());
+      VarValue v = var.value.blank();
       if (src.constant) {
         if (!v.setJson(*src.constant)) {
           continue;
@@ -975,8 +1101,14 @@ void
 VariableStore::resetToDefaultsLocked(int64_t now)
 {
   for (auto &var : m_vars) {
+    if (var.deleted) {
+      continue;
+    }
     bool changed = (var.value != var.defaultValue);
     var.value    = var.defaultValue;
+    if (changed) {
+      var.lastChange = now;
+    }
     if (var.aggregate) {
       var.aggregate->clear();
       startPeriod(*var.aggregate, now);
@@ -1230,14 +1362,51 @@ VariableStore::load(const std::string &path, std::string &err)
     }
   }
 
+  // Created variables that were persistent: create them again
+  if (j.contains("created") && j["created"].is_array()) {
+    for (const auto &jc : j["created"]) {
+      VariableSpec spec;
+      if (!jc.is_object() || !jc.contains("name") || !jc["name"].is_string() || !jc.contains("type") ||
+          !jc["type"].is_string() || !parseVarType(jc["type"].get<std::string>(), spec.type)) {
+        continue;
+      }
+      spec.name       = jc["name"].get<std::string>();
+      spec.persistent = true;
+      if (jc.contains("size") && jc["size"].is_number_unsigned()) {
+        spec.stringSize = jc["size"].get<size_t>();
+      }
+      if (jc.contains("description") && jc["description"].is_string()) {
+        spec.description = jc["description"].get<std::string>();
+      }
+      if (jc.contains("unit") && jc["unit"].is_string()) {
+        spec.unit = jc["unit"].get<std::string>();
+      }
+      if (jc.contains("value") && !jc["value"].is_null()) {
+        spec.value = jc["value"];
+      }
+      // Without the listener: this is the state at start, not a client action
+      StructureListener listener;
+      std::swap(listener, m_structureListener);
+      CreateResult res = createLocked(spec, 0);
+      std::swap(listener, m_structureListener);
+      if (CreateResult::Ok == res) {
+        Variable &var = m_vars.back();
+        var.updates = var.lastUpdate = var.lastChange = 0;
+      }
+    }
+  }
+
   if (j.contains("variables") && j["variables"].is_object()) {
     for (auto &var : m_vars) {
+      if (var.created) {
+        continue;
+      }
       if (!var.persistent || !j["variables"].contains(var.name)) {
         continue;
       }
       const json &jv = j["variables"][var.name];
       const json &value = (jv.is_object() && jv.contains("value")) ? jv["value"] : jv;
-      VarValue v(var.value.type());
+      VarValue v = var.value.blank();
       if (!value.is_null() && v.setJson(value)) {
         var.value = v;
       }
@@ -1261,8 +1430,25 @@ VariableStore::save(const std::string &path, std::string &err) const
       j["user-id"].push_back(b);
     }
     j["variables"] = json::object();
+    j["created"]   = json::array();
     for (const auto &var : m_vars) {
-      if (!var.persistent) {
+      if (!var.persistent || var.deleted) {
+        continue;
+      }
+      if (var.created) {
+        json jc = { { "name", var.name },
+                    { "type", varTypeName(var.value.type()) },
+                    { "value", var.value.toJson() } };
+        if (VarType::String == var.value.type()) {
+          jc["size"] = var.size();
+        }
+        if (!var.description.empty()) {
+          jc["description"] = var.description;
+        }
+        if (!var.unit.empty()) {
+          jc["unit"] = var.unit;
+        }
+        j["created"].push_back(jc);
         continue;
       }
       j["variables"][var.name] = { { "type", varTypeName(var.value.type()) }, { "value", var.value.toJson() } };
@@ -1321,6 +1507,10 @@ VariableStore::mdf() const
 
   for (const auto &var : m_vars) {
 
+    if (var.deleted) {
+      continue;
+    }
+
     std::string access = var.writable ? "rw" : "r";
 
     // Description: the configured text followed by what the driver knows
@@ -1364,6 +1554,9 @@ VariableStore::mdf() const
     if (VarType::Bool == var.value.type()) {
       rvars << " bitpos=\"0\"";
     }
+    if (VarType::String == var.value.type()) {
+      rvars << " size=\"" << var.size() << "\"";
+    }
     rvars << " access=\"" << access << "\">\n";
     if (!desc.empty()) {
       rvars << "        <description lang=\"en\">" << xmlEscape(desc) << "</description>\n";
@@ -1380,7 +1573,7 @@ VariableStore::mdf() const
       << "    <name>" << xmlEscape(m_node.name) << "</name>\n"
       << "    <model>vscpl2drv-variable</model>\n"
       << "    <version>" << xmlEscape(m_node.version) << "</version>\n"
-      << "    <description lang=\"en\">VSCP Level II variable driver. Holds " << m_vars.size()
+      << "    <description lang=\"en\">VSCP Level II variable driver. Holds " << m_byName.size()
       << " typed variables updated from VSCP events, by register writes or by aggregation of other variables. "
          "Each variable is stored MSB first in the Level II register space (page 0) at the offset given below. "
          "The VSCP standard registers are at 0xFFFFFF80-0xFFFFFFFF.</description>\n"

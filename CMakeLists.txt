@@ -162,13 +162,15 @@ add_library(variable-core STATIC
   ./src/vartype.cpp
   ./src/varstore.cpp
   ./src/wsapi.cpp
+  ./src/users.cpp
   ./src/report.cpp
 )
 target_include_directories(variable-core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${vscp_SOURCE_DIR}/src/vscp/common
 )
-target_link_libraries(variable-core PUBLIC nlohmann_json::nlohmann_json)
+# Mongoose for MD5 and address parsing (users)
+target_link_libraries(variable-core PUBLIC nlohmann_json::nlohmann_json mongoose-static)
 set_target_properties(variable-core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 add_library(${PROJECT_NAME} SHARED

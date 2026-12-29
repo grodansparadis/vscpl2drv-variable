@@ -10,6 +10,7 @@
 // <info@vscp.org>
 //
 
+#include "users.h"
 #include "varstore.h"
 #include "vartype.h"
 #include "wsapi.h"
@@ -89,7 +90,8 @@ testTypes()
   CHECK(parseVarType("int16_t", t) && (VarType::Int16 == t));
   CHECK(parseVarType("ULONG", t) && (VarType::UInt32 == t));
   CHECK(parseVarType("boolean", t) && (VarType::Bool == t));
-  CHECK(!parseVarType("string", t));
+  CHECK(parseVarType("string", t) && (VarType::String == t));
+  CHECK(!parseVarType("datetime", t));
 
   VarValue i16(VarType::Int16);
   i16.setDouble(-2.6);
@@ -549,6 +551,493 @@ testSubscribe()
   CHECK(n["variable"]["name"] == "counter");
 }
 
+
+///////////////////////////////////////////////////////////////////////////////
+//          String, date and time (the remote variable types of the MDF)
+///////////////////////////////////////////////////////////////////////////////
+
+static void
+testTextTypes()
+{
+  VarType t;
+  CHECK(parseVarType("date", t) && (VarType::Date == t));
+  CHECK(parseVarType("TIME", t) && (VarType::Time == t));
+  CHECK(!varTypeIsNumeric(VarType::String) && varTypeIsNumeric(VarType::Bool));
+
+  VarValue s(VarType::String, 8);
+  CHECK(8 == s.size());
+  CHECK(s.setJson("hello"));
+  CHECK("hello" == s.toString());
+  CHECK(json("hello") == s.toJson());
+  CHECK(('h' == s.bytes()[0]) && (0 == s.bytes()[5]) && (0 == s.bytes()[7])); // NUL padded
+  CHECK(!s.setJson("too long text"));
+  CHECK("hello" == s.toString()); // unchanged
+  CHECK(s.setJson(12));
+  CHECK("12" == s.toString());
+  CHECK(s.setJson(true) && ("true" == s.toString()));
+  CHECK(!s.setJson(nullptr));
+  CHECK(VarValue(VarType::String, 0).size() == 1);
+  CHECK(VarValue(VarType::String, 100000).size() == STRING_MAX_SIZE);
+
+  VarValue d(VarType::Date);
+  CHECK(4 == d.size());
+  CHECK("" == d.toString()); // all zero
+  CHECK(d.setJson("2026-12-29"));
+  CHECK((0x07 == d.bytes()[0]) && (0xEA == d.bytes()[1]) && (12 == d.bytes()[2]) && (29 == d.bytes()[3]));
+  CHECK("2026-12-29" == d.toString());
+  CHECK(!d.setJson("2026-02-30"));
+  CHECK(!d.setJson("2026-13-01"));
+  CHECK(!d.setJson("2026-1-01"));
+  CHECK(!d.setJson(20261229));
+  CHECK(d.setJson("2024-02-29")); // leap year
+  CHECK(!d.setJson("2023-02-29"));
+  CHECK(d.setJson("") && ("" == d.toString()));
+  CHECK(0.0 == d.toDouble());
+
+  VarValue tm(VarType::Time);
+  CHECK(3 == tm.size());
+  CHECK(tm.setJson("23:59:58") && ("23:59:58" == tm.toString()));
+  CHECK(tm.setJson("07:05") && ("07:05:00" == tm.toString()));
+  CHECK(!tm.setJson("24:00:00"));
+  CHECK(!tm.setJson("12:60"));
+
+  // In the configuration
+  json cfg = json::parse(R"({
+    "variables": [
+      { "name": "label", "type": "string", "size": 10, "access": "rw", "default": "start" },
+      { "name": "day", "type": "date", "access": "rw", "default": "2026-01-02" },
+      { "name": "at", "type": "time", "access": "rw" },
+      { "name": "mode", "type": "string", "source": { "class": 20, "type": 3, "value": "on" } },
+      { "name": "n", "type": "int8_t" }
+    ]
+  })");
+  VariableStore store;
+  std::string err;
+  CHECK(store.configure(cfg, err));
+  CHECK(0 == store.get("label")->offset);
+  CHECK(10 == store.get("day")->offset); // after the 10 string bytes
+  CHECK(14 == store.get("at")->offset);
+  CHECK(17 == store.get("mode")->offset);
+  CHECK("start" == store.get("label")->value.toString());
+  CHECK("2026-01-02" == store.get("day")->value.toString());
+
+  // Registers: the string bytes, MSB first for the date
+  std::vector<uint8_t> regs = store.readRegisters(0, 14);
+  CHECK(('s' == regs[0]) && (0 == regs[5]));
+  CHECK((0x07 == regs[10]) && (0xEA == regs[11]) && (1 == regs[12]) && (2 == regs[13]));
+
+  // A constant source sets the string
+  vscpEvent ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.vscp_class = 20;
+  ev.vscp_type  = 3;
+  CHECK(1 == store.handleEvent(&ev, 50));
+  CHECK("on" == store.get("mode")->value.toString());
+
+  std::string mdf = store.mdf();
+  CHECK(std::string::npos != mdf.find("<remotevar name=\"label\" type=\"string\" default=\"start\" page=\"0\" offset=\"0\" size=\"10\""));
+  CHECK(std::string::npos != mdf.find("<remotevar name=\"day\" type=\"date\""));
+
+  // Not allowed for non-numeric types
+  const char *bad[] = {
+    R"({"variables":[{"name":"s","type":"string","source":{"class":10,"type":6}}]})",
+    R"({"variables":[{"name":"s","type":"string"},{"name":"a","type":"double","aggregate":{"variable":"s","function":"mean","period":60}}]})",
+    R"({"variables":[{"name":"d","type":"double"},{"name":"a","type":"date","aggregate":{"variable":"d","function":"mean","period":60}}]})",
+    R"({"variables":[{"name":"s","type":"string","size":0}]})",
+    R"({"variables":[{"name":"s","type":"string","size":2000}]})",
+    R"({"variables":[{"name":"i","type":"int16_t","size":4}]})",
+    R"({"variables":[{"name":"s","type":"string","size":3,"default":"four"}]})",
+  };
+  for (const char *b : bad) {
+    VariableStore st;
+    std::string e;
+    bool ok = st.configure(json::parse(b), e);
+    CHECK(!ok);
+    if (ok) {
+      fprintf(stderr, "  accepted: %s\n", b);
+    }
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+//                      Variables created at runtime
+///////////////////////////////////////////////////////////////////////////////
+
+static void
+testCreateDelete()
+{
+  VariableStore store;
+  std::string err;
+  CHECK(store.configure(json::parse(R"({"variables":[{"name":"a","type":"uint16_t"}]})"), err));
+
+  std::vector<std::string> events;
+  store.setStructureListener(
+    [&events](const Variable &v, bool created) { events.push_back((created ? "+" : "-") + v.name); });
+
+  VariableSpec spec;
+  spec.name       = "note";
+  spec.type       = VarType::String;
+  spec.stringSize = 16;
+  spec.persistent = true;
+  spec.value      = json("hi");
+  CHECK(CreateResult::Ok == store.create(spec, 1000));
+  auto v = store.get("note");
+  CHECK(v && v->created && v->writable && v->persistent);
+  CHECK(2 == v->offset); // after a
+  CHECK(16 == v->size());
+  CHECK("hi" == v->value.toString());
+  CHECK(1000 == v->lastChange);
+  CHECK(CreateResult::Exists == store.create(spec, 1000));
+  CHECK(CreateResult::Exists == store.create(VariableSpec{ "a" }, 1000));
+
+  VariableSpec bad;
+  bad.name = "bad name";
+  CHECK(CreateResult::InvalidName == store.create(bad, 1000));
+  bad.name  = "x";
+  bad.type  = VarType::Date;
+  bad.value = json("2026-99-01");
+  CHECK(CreateResult::InvalidValue == store.create(bad, 1000));
+
+  VariableSpec d;
+  d.name = "count";
+  CHECK(CreateResult::Ok == store.create(d, 1001));
+  CHECK(18 == store.get("count")->offset);
+  CHECK(VarType::Double == store.get("count")->value.type());
+  CHECK(0 == store.get("count")->lastChange); // no value given
+  CHECK(3 == store.size());
+
+  // Register writes reach created variables (they are writable)
+  store.writeRegisters(18, { 0x40, 0x45, 0, 0, 0, 0, 0, 0 }, 1002);
+  CHECK_NEAR(42.0, store.get("count")->value.toDouble(), 1e-9);
+
+  // Change time follows changes only
+  CHECK(store.setValue("count", 42, 1003));
+  CHECK(1002 == store.get("count")->lastChange);
+  CHECK(1003 == store.get("count")->lastUpdate);
+
+  CHECK(RemoveResult::Configured == store.remove("a"));
+  CHECK(RemoveResult::NoSuchVariable == store.remove("nope"));
+  CHECK(RemoveResult::Ok == store.remove("count"));
+  CHECK(!store.get("count"));
+  CHECK(2 == store.size());
+  CHECK(2 == store.names().size());
+  CHECK(std::string::npos == store.mdf().find("\"count\""));
+  CHECK(0 == store.readRegisters(18, 1)[0]); // gone from register space
+
+  CHECK((std::vector<std::string>{ "+note", "+count", "-count" }) == events);
+
+  // The deleted slot keeps the indexes of the others; a new variable goes after the last
+  VariableSpec e;
+  e.name = "count";
+  CHECK(CreateResult::Ok == store.create(e, 1004));
+  CHECK(18 == store.get("count")->offset);
+
+  // Persistent created variables come back after a restart, the others not
+  std::string path = (std::filesystem::temp_directory_path() / "vscpl2drv-variable-created.json").string();
+  CHECK(store.save(path, err));
+  VariableStore again;
+  CHECK(again.configure(json::parse(R"({"variables":[{"name":"a","type":"uint16_t"}]})"), err));
+  CHECK(again.load(path, err));
+  auto n = again.get("note");
+  CHECK(n && n->created && n->persistent && (16 == n->size()) && ("hi" == n->value.toString()));
+  CHECK(!again.get("count"));
+  CHECK(RemoveResult::Ok == again.remove("note"));
+  std::filesystem::remove(path);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+//                                Users
+///////////////////////////////////////////////////////////////////////////////
+
+static const char *USERS = R"({
+  "users": [
+    { "name": "admin", "password": "2d1e4f91dae49cd08eaba2293e422273", "rights": "admin" },
+    { "name": "user", "password": "8c3088f1b27432344f14d82033749797", "rights": "user" },
+    { "name": "writer", "password": "WRITERHASH", "rights": ["user", "variable-write"] },
+    { "name": "local", "password": "LOCALHASH", "rights": "tcp/variable-create",
+      "remotes": ["+127.0.0.0/8", "-127.0.0.13", "+::1"] },
+    { "name": "events", "password": "EVENTSHASH", "rights": "send-events/receive-events" }
+  ]
+})";
+
+static UserList
+testUsersList()
+{
+  std::string text = USERS;
+  auto put = [&text](const std::string &key, const std::string &user) {
+    text.replace(text.find(key), key.size(), passwordHash(user, "secret"));
+  };
+  put("WRITERHASH", "writer");
+  put("LOCALHASH", "local");
+  put("EVENTSHASH", "events");
+  UserList users;
+  std::string err;
+  CHECK(users.loadJson(json::parse(text), err));
+  return users;
+}
+
+static void
+testUsers()
+{
+  // The hashes of the sample users file of the VSCP server drivers
+  CHECK("2d1e4f91dae49cd08eaba2293e422273" == passwordHash("admin", "secret"));
+  CHECK("8c3088f1b27432344f14d82033749797" == passwordHash("user", "secret"));
+
+  CHECK(Access::Create == accessFromRights(parseRights(json("admin"))));
+  CHECK(Access::Read == accessFromRights(parseRights(json("user"))));
+  CHECK(Access::Write == accessFromRights(parseRights(json("user/variable-write"))));
+  CHECK(Access::Write == accessFromRights(parseRights(json("user,variable-write"))));
+  CHECK(Access::None == accessFromRights(parseRights(json("tcp/send-events"))));
+  CHECK(Access::Create == accessFromRights(parseRights(json("0x400"))));
+  CHECK(Access::Read == accessFromRights(parseRights(json::array({ "receive-events", "variable-read" }))));
+
+  UserList users = testUsersList();
+  CHECK(5 == users.size());
+  CHECK(users.check("admin", "secret"));
+  CHECK(!users.check("admin", "Secret"));
+  CHECK(!users.check("nobody", "secret"));
+
+  uint8_t lo[16]    = { 127, 0, 0, 1 };
+  uint8_t lo13[16]  = { 127, 0, 0, 13 };
+  uint8_t lan[16]   = { 192, 168, 1, 2 };
+  uint8_t ip6lo[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+  std::vector<std::string> remotes = users.check("local", "secret")->remotes;
+  CHECK(remoteAllowed(remotes, lo, false));
+  CHECK(!remoteAllowed(remotes, lo13, false));
+  CHECK(!remoteAllowed(remotes, lan, false));
+  CHECK(remoteAllowed(remotes, ip6lo, true));
+  CHECK(remoteAllowed({}, lan, false));
+  CHECK(!remoteAllowed({ "-192.168.0.0/16" }, lan, false));
+  CHECK(remoteAllowed({ "-10.0.0.0/8" }, lan, false)); // only denies
+
+  std::string err;
+  UserList u2;
+  CHECK(!u2.loadJson(json::parse(R"({"users":[{"name":"a"}]})"), err));
+  CHECK(!u2.loadJson(json::parse(R"({"users":[{"name":"a","password":"x"},{"name":"a","password":"y"}]})"), err));
+  CHECK(!u2.loadJson(json::parse(R"({"people":[]})"), err));
+}
+
+///////////////////////////////////////////////////////////////////////////////
+//                      Logins and rights (JSON requests)
+///////////////////////////////////////////////////////////////////////////////
+
+static json
+req(const ApiContext &ctx, ClientSession &session, const std::string &request)
+{
+  return json::parse(handleRequest(ctx, session, request));
+}
+
+static void
+testJsonAccess()
+{
+  VariableStore store;
+  std::string err;
+  CHECK(store.configure(baseConfig(), err));
+  UserList users = testUsersList();
+
+  uint8_t lo[16] = { 127, 0, 0, 1 };
+  ApiContext ctx;
+  ctx.store     = &store;
+  ctx.users     = &users;
+  ctx.now       = 5000;
+  ctx.steadyNow = 100;
+  ctx.ip        = lo;
+
+  // Nothing before a login
+  ClientSession anon;
+  json r = req(ctx, anon, R"({"id":1,"cmd":"get","name":"temp"})");
+  CHECK((r["ok"] == false) && (r["id"] == 1));
+  CHECK(std::string::npos != r["error"].get<std::string>().find("log in"));
+
+  // Read only user
+  ClientSession reader;
+  r = req(ctx, reader, R"({"cmd":"login","user":"user","password":"secret"})");
+  CHECK((r["ok"] == true) && (r["access"] == "read") && (r["user"] == "user"));
+  CHECK(req(ctx, reader, R"({"cmd":"get","name":"temp"})")["ok"] == true);
+  CHECK(req(ctx, reader, R"({"cmd":"list"})")["ok"] == true);
+  r = req(ctx, reader, R"({"cmd":"set","name":"counter","value":1})");
+  CHECK((r["ok"] == false) && (std::string::npos != r["error"].get<std::string>().find("variable-write")));
+  r = req(ctx, reader, R"({"cmd":"create","name":"x"})");
+  CHECK((r["ok"] == false) && (std::string::npos != r["error"].get<std::string>().find("variable-create")));
+
+  // Writer
+  ClientSession writer;
+  CHECK(req(ctx, writer, R"({"cmd":"login","user":"writer","password":"secret"})")["access"] == "write");
+  r = req(ctx, writer, R"({"cmd":"set","name":"counter","value":5})");
+  CHECK((r["ok"] == true) && (r["variable"]["value"] == 5));
+  CHECK(r["variable"]["changed"] == 5000);
+  CHECK(r["variable"]["change-time"] == isoTime(5000));
+  CHECK(req(ctx, writer, R"({"cmd":"create","name":"x"})")["ok"] == false);
+
+  // Creator, only from where the users file allows
+  ClientSession creator;
+  r = req(ctx, creator, R"({"cmd":"login","user":"local","password":"secret"})");
+  CHECK((r["ok"] == true) && (r["access"] == "create"));
+  r = req(ctx, creator,
+          R"({"cmd":"create","name":"msg","type":"string","size":20,"persistent":true,"value":"hello","unit":"text"})");
+  CHECK(r["ok"] == true);
+  CHECK((r["variable"]["type"] == "string") && (r["variable"]["size"] == 20) && (r["variable"]["value"] == "hello"));
+  CHECK((r["variable"]["created"] == true) && (r["variable"]["persistent"] == true) && (r["variable"]["access"] == "rw"));
+  CHECK(req(ctx, creator, R"({"cmd":"create","name":"msg"})")["ok"] == false);
+  CHECK(req(ctx, creator, R"({"cmd":"create","name":"y","type":"color"})")["ok"] == false);
+  CHECK(req(ctx, creator, R"({"cmd":"create","name":"y","type":"date","value":"2026-12-29"})")["variable"]["value"] ==
+        "2026-12-29");
+  r = req(ctx, creator, R"({"cmd":"delete","name":"temp"})");
+  CHECK((r["ok"] == false) && (std::string::npos != r["error"].get<std::string>().find("configuration")));
+  CHECK(req(ctx, creator, R"({"cmd":"delete","name":"y"})")["ok"] == true);
+  CHECK(!store.get("y"));
+
+  uint8_t lo13[16] = { 127, 0, 0, 13 };
+  ApiContext from13 = ctx;
+  from13.ip         = lo13;
+  ClientSession refused;
+  CHECK(req(from13, refused, R"({"cmd":"login","user":"local","password":"secret"})")["ok"] == false);
+
+  // A user without variable rights
+  ClientSession ev;
+  r = req(ctx, ev, R"({"cmd":"login","user":"events","password":"secret"})");
+  CHECK((r["ok"] == false) && (std::string::npos != r["error"].get<std::string>().find("no variable rights")));
+
+  // Three wrong passwords close the connection
+  ClientSession guesser;
+  for (int i = 0; i < 3; i++) {
+    CHECK(req(ctx, guesser, R"({"cmd":"login","user":"admin","password":"guess"})")["ok"] == false);
+  }
+  CHECK(guesser.closeRequested);
+
+  // Without users everyone reads and writes, but does not create
+  ApiContext open = ctx;
+  open.users      = nullptr;
+  ClientSession any;
+  CHECK(req(open, any, R"({"cmd":"set","name":"counter","value":6})")["ok"] == true);
+  CHECK(req(open, any, R"({"cmd":"create","name":"z"})")["ok"] == false);
+
+  // Timer reports
+  ClientSession t;
+  CHECK(req(ctx, t, R"({"cmd":"login","user":"user","password":"secret"})")["ok"] == true);
+  r = req(ctx, t, R"({"cmd":"timer","names":["temp","counter"],"interval":10})");
+  CHECK((r["ok"] == true) && (r["timers"]["temp"] == 10) && (r["timers"]["counter"] == 10));
+  CHECK(110.0 == t.timers["temp"].next);
+  CHECK(req(ctx, t, R"({"cmd":"timer","name":"nope","interval":10})")["ok"] == false);
+  CHECK(req(ctx, t, R"({"cmd":"timer","interval":99999999})")["ok"] == false);
+  r = req(ctx, t, R"({"cmd":"timer","name":"temp","interval":0})");
+  CHECK((r["ok"] == true) && !r["timers"].contains("temp"));
+  CHECK(req(ctx, t, R"({"cmd":"timer","interval":5})")["timers"]["*"] == 5);
+  CHECK(!t.textPush);
+
+  // Push messages
+  Variable var = *store.get("msg");
+  json p      = json::parse(pushMessage("timer", var, false, false));
+  CHECK((p["event"] == "timer") && (p["variable"]["value"] == "hello"));
+  CHECK(json::parse(pushMessage("deleted", var, false, false))["name"] == "msg");
+  CHECK(json::parse(pushMessage("created", var, false, false))["variable"]["name"] == "msg");
+  CHECK("AUTO msg,TIMER,\"hello\"," + isoTime(5000) + "\r\n" == pushMessage("timer", var, false, true));
+  CHECK("DELETED msg\r\n" == pushMessage("deleted", var, false, true));
+}
+
+///////////////////////////////////////////////////////////////////////////////
+//                              Text commands
+///////////////////////////////////////////////////////////////////////////////
+
+static void
+testTextCommands()
+{
+  VariableStore store;
+  std::string err;
+  CHECK(store.configure(baseConfig(), err));
+  UserList users = testUsersList();
+
+  uint8_t lo[16] = { 127, 0, 0, 1 };
+  ApiContext ctx;
+  ctx.store     = &store;
+  ctx.users     = &users;
+  ctx.now       = 7000;
+  ctx.steadyNow = 50;
+  ctx.ip        = lo;
+
+  ClientSession s;
+  CHECK(0 == handleRequest(ctx, s, "READ temp").rfind("-OK - log in", 0));
+  CHECK("+OK - Password please.\r\n" == handleRequest(ctx, s, "user local"));
+  CHECK("-OK - wrong user or password\r\n" == handleRequest(ctx, s, "PASS nope"));
+  CHECK(0 == handleRequest(ctx, s, "PASS secret").rfind("-OK - USER first", 0));
+  CHECK("+OK - Password please.\r\n" == handleRequest(ctx, s, "USER local"));
+  CHECK("+OK - Logged in (create).\r\n" == handleRequest(ctx, s, "PASS secret"));
+
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "WRITE counter,12"));
+  CHECK("12\r\n+OK - Success.\r\n" == handleRequest(ctx, s, "READ counter"));
+  CHECK(isoTime(7000) + "\r\n+OK - Success.\r\n" == handleRequest(ctx, s, "change counter"));
+  CHECK("never\r\n+OK - Success.\r\n" == handleRequest(ctx, s, "CHANGE big"));
+  CHECK(0 == handleRequest(ctx, s, "WRITE temp,3").rfind("-OK - variable 'temp' is read only", 0));
+  CHECK(0 == handleRequest(ctx, s, "WRITE counter,abc").rfind("-OK - the value is not valid", 0));
+  CHECK(0 == handleRequest(ctx, s, "READ nope").rfind("-OK - no variable", 0));
+  CHECK(0 == handleRequest(ctx, s, "FROB").rfind("-OK - unknown command", 0));
+
+  // Create a string: commas and quotes in values
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "CREATE greeting,no,string,32"));
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "WRITE greeting,\"Hi, \\\"you\\\"\""));
+  CHECK("\"Hi, \\\"you\\\"\"\r\n+OK - Success.\r\n" == handleRequest(ctx, s, "READ greeting"));
+  CHECK("Hi, \"you\"" == store.get("greeting")->value.toString());
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "WRITE greeting,plain, with comma"));
+  CHECK("plain, with comma" == store.get("greeting")->value.toString());
+  CHECK(0 == handleRequest(ctx, s, "WRITE greeting,\"open").rfind("-OK - the value has", 0));
+
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "CREATE level,yes"));
+  CHECK(VarType::Double == store.get("level")->value.type());
+  CHECK(store.get("level")->persistent);
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "CREATE when,no,date"));
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "WRITE when,2026-12-29"));
+  CHECK("2026-12-29\r\n+OK - Success.\r\n" == handleRequest(ctx, s, "READ when"));
+  CHECK(0 == handleRequest(ctx, s, "CREATE level,yes").rfind("-OK - there is already", 0));
+  CHECK(0 == handleRequest(ctx, s, "CREATE x,maybe").rfind("-OK - persistent must be", 0));
+  CHECK(0 == handleRequest(ctx, s, "CREATE x,no,blob").rfind("-OK - unknown type", 0));
+  CHECK(0 == handleRequest(ctx, s, "CREATE x").rfind("-OK - CREATE name", 0));
+
+  std::string list = handleRequest(ctx, s, "LIST");
+  CHECK(std::string::npos != list.find("temp,float,r,yes\r\n"));
+  CHECK(std::string::npos != list.find("greeting,string,rw,no\r\n"));
+
+  // AUTO
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "AUTO counter,CHANGE,ON"));
+  CHECK(s.textPush && s.names.count("counter"));
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "AUTO temp,TIMER,30"));
+  CHECK((30 == s.timers["temp"].interval) && (80.0 == s.timers["temp"].next));
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "AUTO temp,TIMER,0"));
+  CHECK(!s.timers.count("temp"));
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "auto counter,change,off"));
+  CHECK(!s.subscribed());
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "AUTO *,CHANGE,ON"));
+  CHECK(s.all);
+  CHECK(0 == handleRequest(ctx, s, "AUTO counter,CHANGE,OFF").rfind("-OK - subscribed to all", 0));
+  CHECK(0 == handleRequest(ctx, s, "AUTO nope,CHANGE,ON").rfind("-OK - no variable", 0));
+  CHECK(0 == handleRequest(ctx, s, "AUTO counter,SOMETIMES,1").rfind("-OK - AUTO", 0));
+  CHECK(0 == handleRequest(ctx, s, "AUTO counter,TIMER,soon").rfind("-OK - AUTO", 0));
+
+  Variable c = *store.get("counter");
+  CHECK("AUTO counter,CHANGE,12," + isoTime(7000) + "\r\n" == pushMessage("update", c, true, true));
+
+  // DELETE forgets the subscriptions of the variable
+  handleRequest(ctx, s, "AUTO greeting,TIMER,5");
+  CHECK("+OK - Success.\r\n" == handleRequest(ctx, s, "DELETE greeting"));
+  CHECK(!s.timers.count("greeting") && !store.get("greeting"));
+  CHECK(0 == handleRequest(ctx, s, "DELETE temp").rfind("-OK - variable 'temp' is in the configuration", 0));
+
+  // Several lines in one message; MDF; HELP; QUIT
+  CHECK("+OK - Success.\r\n+OK - Success.\r\n" == handleRequest(ctx, s, "NOOP\r\nNOOP\r\n"));
+  std::string mdf = handleRequest(ctx, s, "MDF");
+  CHECK((0 == mdf.rfind("<?xml", 0)) && (std::string::npos != mdf.find("</vscp>\r\n+OK - Success.\r\n")));
+  CHECK(std::string::npos != handleRequest(ctx, s, "HELP").find("AUTO name,TIMER,secs"));
+  CHECK(0 == handleRequest(ctx, s, "QUIT").rfind("+OK", 0));
+  CHECK(s.closeRequested);
+
+  // A read only user
+  ClientSession r;
+  handleRequest(ctx, r, "USER user");
+  CHECK("+OK - Logged in (read).\r\n" == handleRequest(ctx, r, "PASS secret"));
+  CHECK(0 == handleRequest(ctx, r, "WRITE counter,1").rfind("-OK - permission denied: needs the variable-write", 0));
+  CHECK(0 == handleRequest(ctx, r, "CREATE q,no").rfind("-OK - permission denied: needs the variable-create", 0));
+  CHECK(0 == handleRequest(ctx, r, "READ counter").rfind("12\r\n", 0));
+}
+
 int
 main()
 {
@@ -562,6 +1051,11 @@ main()
   testMdf();
   testWsApi();
   testSubscribe();
+  testTextTypes();
+  testCreateDelete();
+  testUsers();
+  testJsonAccess();
+  testTextCommands();
 
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

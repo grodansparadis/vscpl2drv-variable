@@ -54,6 +54,8 @@
 
 #include <canal.h>
 #include <mongoose.h>
+#include <fstream>
+#include "users.h"
 #include <nlohmann/json.hpp>
 #include <vscp-class.h>
 #include <vscp-type.h>
@@ -264,6 +266,34 @@ pollUntil(struct mg_mgr *mgr, int ms, const std::function<bool()> &done)
   auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
   while ((std::chrono::steady_clock::now() < end) && !done()) {
     mg_mgr_poll(mgr, 20);
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// A small text (tcp) client
+// ---------------------------------------------------------------------------
+
+struct tcpClient {
+  bool bOpen   = false;
+  bool bClosed = false;
+  std::string data;
+};
+
+static void
+tcpHandler(struct mg_connection *c, int ev, void *ev_data)
+{
+  (void) ev_data;
+  tcpClient *t = static_cast<tcpClient *>(c->fn_data);
+  if (MG_EV_CONNECT == ev) {
+    t->bOpen = true;
+  }
+  else if (MG_EV_READ == ev) {
+    t->data.append(reinterpret_cast<const char *>(c->recv.buf), c->recv.len);
+    mg_iobuf_del(&c->recv, 0, c->recv.len);
+  }
+  else if ((MG_EV_CLOSE == ev) || (MG_EV_ERROR == ev)) {
+    t->bClosed = true;
   }
 }
 
@@ -502,18 +532,32 @@ main(int argc, char *argv[])
     }
     double writeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     bool bLast     = false;
+    int resent     = 0;
     auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(120); // QEMU is slow
+    auto resendAt  = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!bLast && (std::chrono::steady_clock::now() < deadline)) {
       collect(h, 50); // Reports and updates are not looked at here
       std::vector<uint8_t> r = readRegs(h, 0, 4);
       bLast                  = (4 == r.size()) && closeTo(beFloat(r, 0), (N - 1) % 1000 + 0.5);
+      // A full queue (max-queue-size) drops events, maybe the last one on a busy computer:
+      // send it again when the driver has had time to empty its queue
+      if (!bLast && (std::chrono::steady_clock::now() > resendAt)) {
+        sendTo(h, 10, 6, measData(static_cast<float>((N - 1) % 1000) + 0.5f, 0));
+        resent++;
+        resendAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      }
     }
     double allMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     check(bLast, "100000 events: the last value is in the register");
-    printf("     VSCPWrite: %.2f us per event. Handled: %.0f events/s (%.0f ms for 100000).\n",
-           writeMs * 1000.0 / N,
-           N / (allMs / 1000.0),
-           allMs);
+    if (resent) {
+      printf("     The last event was dropped (queue full) and sent again %d time(s): no speed measured.\n", resent);
+    }
+    else {
+      printf("     VSCPWrite: %.2f us per event. Handled: %.0f events/s (%.0f ms for 100000).\n",
+             writeMs * 1000.0 / N,
+             N / (allMs / 1000.0),
+             allMs);
+    }
     sendTo(h, 10, 6, measData(-4.5f, 0)); // The value the restart test expects
     sleepMs(200);
 
@@ -528,6 +572,196 @@ main(int argc, char *argv[])
     if (h) {
       pClose(h);
     }
+  }
+
+
+  // ---- Users, the text interface, created variables, timer reports ----
+  {
+    std::filesystem::path udir =
+      std::filesystem::temp_directory_path() / ("vscpl2drv-variable-users-" + std::to_string(getpid()));
+    std::filesystem::remove_all(udir);
+    std::filesystem::create_directories(udir);
+    std::string usersPath   = (udir / "users.json").generic_string();
+    std::string persistPath = (udir / "variables.json").generic_string();
+    {
+      json users = { { "users",
+                       json::array({ { { "name", "admin" },
+                                       { "password", vscpvar::passwordHash("admin", "secret") },
+                                       { "rights", "admin" },
+                                       { "remotes", json::array({ "+127.0.0.0/8" }) } },
+                                     { { "name", "reader" },
+                                       { "password", vscpvar::passwordHash("reader", "pw") },
+                                       { "rights", "user" } } }) } };
+      std::ofstream out(usersPath);
+      out << users.dump(2);
+    }
+    int uport          = 20000 + ((getpid() + 7) % 20000);
+    std::string uwsUrl = "ws://127.0.0.1:" + std::to_string(uport);
+    std::string tcpUrl = "tcp://127.0.0.1:" + std::to_string(uport + 1);
+    json ucfg          = {
+      { "persistence-path", persistPath },
+      { "save-interval", 0 },
+      { "heartbeat-interval", 0 },
+      { "path-users", usersPath },
+      { "logging", { { "console-enable-log", false } } },
+      { "websocket", { { "enable", true }, { "url", uwsUrl }, { "path", "/variables" } } },
+      { "tcp", { { "enable", true }, { "url", tcpUrl } } },
+      { "variables",
+        json::array({ { { "name", "setpoint" }, { "type", "int16_t" }, { "access", "rw" }, { "default", 21 } },
+                      { { "name", "label" }, { "type", "string" }, { "size", 12 }, { "access", "rw" },
+                        { "default", "start" } } }) },
+    };
+
+    long uh = pOpen(ucfg.dump().c_str(), (const char *) g_guid);
+    check(0 != uh, "VSCPOpen with users, websocket and tcp");
+    if (uh) {
+      struct mg_mgr mgr;
+      mg_log_set(MG_LL_NONE);
+      mg_mgr_init(&mgr);
+
+      tcpClient tc;
+      mg_connection *tcon = mg_connect(&mgr, tcpUrl.c_str(), tcpHandler, &tc);
+      pollUntil(&mgr, 2000, [&] { return std::string::npos != tc.data.find("\r\n"); });
+      check(0 == tc.data.rfind("+OK - VSCP variable driver text interface", 0), "Text interface: welcome line");
+
+      // Send a command and wait for the line that ends its response
+      auto cmd = [&](const std::string &line) {
+        tc.data.clear();
+        std::string s = line + "\r\n";
+        mg_send(tcon, s.data(), s.size());
+        pollUntil(&mgr, 2000, [&] {
+          return (std::string::npos != tc.data.find("+OK")) || (std::string::npos != tc.data.find("-OK"));
+        });
+        pollUntil(&mgr, 50, [] { return false; }); // The rest of the response
+        return tc.data;
+      };
+
+      check(0 == cmd("READ setpoint").rfind("-OK - log in", 0), "Text: READ before login is refused");
+      cmd("USER admin");
+      check(0 == cmd("PASS secret").rfind("+OK - Logged in (create)", 0), "Text: admin logs in");
+      check("21\r\n+OK - Success.\r\n" == cmd("READ setpoint"), "Text: READ setpoint");
+      check("\"start\"\r\n+OK - Success.\r\n" == cmd("READ label"), "Text: READ a string (quoted)");
+      check("+OK - Success.\r\n" == cmd("CREATE note,yes,string,16"), "Text: CREATE a persistent string");
+      check("+OK - Success.\r\n" == cmd("WRITE note,\"hello, world\""), "Text: WRITE it");
+      check("+OK - Success.\r\n" == cmd("AUTO note,CHANGE,ON"), "Text: AUTO note,CHANGE,ON");
+
+      // A websocket client logs in with HTTP basic auth and changes note
+      wsClient refused;
+      mg_ws_connect(&mgr, (uwsUrl + "/variables").c_str(), wsHandler, &refused,
+                    "Authorization: Basic %s\r\n", "YWRtaW46d3Jvbmc="); // admin:wrong
+      pollUntil(&mgr, 2000, [&] { return refused.bClosed || refused.bOpen; });
+      check(!refused.bOpen && (401 == refused.status), "Websocket with a wrong password: 401");
+
+      wsClient wc;
+      mg_connection *wcon = mg_ws_connect(&mgr, (uwsUrl + "/variables").c_str(), wsHandler, &wc,
+                                          "Authorization: Basic %s\r\n", "YWRtaW46c2VjcmV0"); // admin:secret
+      pollUntil(&mgr, 2000, [&] { return wc.bOpen || wc.bClosed; });
+      check(wc.bOpen, "Websocket with basic auth: open");
+      auto ask = [&](const json &q) {
+        wc.messages.clear();
+        std::string s = q.dump();
+        mg_ws_send(wcon, s.data(), s.size(), WEBSOCKET_OP_TEXT);
+        pollUntil(&mgr, 2000, [&] { return !wc.messages.empty(); });
+        return wc.messages.empty() ? json() : json::parse(wc.messages[0]);
+      };
+      if (wc.bOpen) {
+        json a = ask({ { "cmd", "get" }, { "name", "note" } });
+        check((a["ok"] == true) && (a["variable"]["value"] == "hello, world"), "Websocket: get the created variable");
+        ask({ { "cmd", "subscribe" } }); // all: also created and deleted
+        tc.data.clear();
+        a = ask({ { "cmd", "set" }, { "name", "note" }, { "value", "changed" } });
+        pollUntil(&mgr, 2000, [&] { return std::string::npos != tc.data.find("\r\n"); });
+        check((a["ok"] == true) && (0 == tc.data.rfind("AUTO note,CHANGE,\"changed\",20", 0)),
+              "Text client gets AUTO note,CHANGE when the websocket client writes: " + tc.data.substr(0, 60));
+
+        // A text command over the websocket
+        wc.messages.clear();
+        mg_ws_send(wcon, "READ setpoint", 13, WEBSOCKET_OP_TEXT);
+        pollUntil(&mgr, 2000, [&] { return !wc.messages.empty(); });
+        check(!wc.messages.empty() && ("21\r\n+OK - Success." == wc.messages[0]), "Websocket: a text command");
+      }
+
+      // Timer report over the text interface
+      check("+OK - Success.\r\n" == cmd("AUTO setpoint,TIMER,1"), "Text: AUTO setpoint,TIMER,1");
+      tc.data.clear();
+      pollUntil(&mgr, 3000, [&] { return std::string::npos != tc.data.find("AUTO setpoint,TIMER,21,"); });
+      check(std::string::npos != tc.data.find("AUTO setpoint,TIMER,21,"), "Text: timer report of setpoint");
+      cmd("AUTO setpoint,TIMER,0");
+
+      // Delete: the websocket client subscribed to all hears of it
+      wc.messages.clear();
+      check("+OK - Success.\r\n" == cmd("CREATE temp2,no,float"), "Text: CREATE a non-persistent float");
+      check("+OK - Success.\r\n" == cmd("DELETE temp2"), "Text: DELETE it");
+      pollUntil(&mgr, 2000, [&] { return wc.messages.size() >= 2; });
+      bool sawCreated = false, sawDeleted = false;
+      for (const auto &m : wc.messages) {
+        json j     = json::parse(m);
+        sawCreated = sawCreated || (("created" == j["event"]) && ("temp2" == j["variable"]["name"]));
+        sawDeleted = sawDeleted || (("deleted" == j["event"]) && ("temp2" == j["name"]));
+      }
+      check(sawCreated && sawDeleted, "Websocket: created and deleted events");
+      check(0 == cmd("DELETE setpoint").rfind("-OK - variable 'setpoint' is in the configuration", 0),
+            "Text: configured variables can not be deleted");
+
+      // A read only user
+      tcpClient tr;
+      mg_connection *rcon = mg_connect(&mgr, tcpUrl.c_str(), tcpHandler, &tr);
+      pollUntil(&mgr, 2000, [&] { return std::string::npos != tr.data.find("\r\n"); });
+      auto rcmd = [&](const std::string &line) {
+        tr.data.clear();
+        std::string s = line + "\r\n";
+        mg_send(rcon, s.data(), s.size());
+        pollUntil(&mgr, 2000, [&] { return std::string::npos != tr.data.find("OK"); });
+        return tr.data;
+      };
+      rcmd("USER reader");
+      check(0 == rcmd("PASS pw").rfind("+OK - Logged in (read)", 0), "Text: reader logs in");
+      check(0 == rcmd("WRITE setpoint,1").rfind("-OK - permission denied", 0), "Text: reader can not write");
+
+      // Three wrong passwords close the connection
+      tcpClient tg;
+      mg_connection *gcon = mg_connect(&mgr, tcpUrl.c_str(), tcpHandler, &tg);
+      pollUntil(&mgr, 2000, [&] { return std::string::npos != tg.data.find("\r\n"); });
+      std::string guesses = "USER admin\r\nPASS a\r\nUSER admin\r\nPASS b\r\nUSER admin\r\nPASS c\r\n";
+      mg_send(gcon, guesses.data(), guesses.size());
+      pollUntil(&mgr, 2000, [&] { return tg.bClosed; });
+      check(tg.bClosed, "Text: closed after three wrong passwords");
+
+      cmd("QUIT");
+      pollUntil(&mgr, 2000, [&] { return tc.bClosed; });
+      check(tc.bClosed, "Text: QUIT closes the connection");
+      mg_mgr_free(&mgr);
+      pClose(uh);
+
+      // After a restart the persistent created variable is back
+      uh = pOpen(ucfg.dump().c_str(), (const char *) g_guid);
+      check(0 != uh, "VSCPOpen again");
+      if (uh) {
+        struct mg_mgr mgr2;
+        mg_mgr_init(&mgr2);
+        tcpClient t2;
+        mg_connection *c2 = mg_connect(&mgr2, tcpUrl.c_str(), tcpHandler, &t2);
+        pollUntil(&mgr2, 2000, [&] { return std::string::npos != t2.data.find("\r\n"); });
+        std::string s = "USER admin\r\nPASS secret\r\nREAD note\r\nREAD temp2\r\n";
+        t2.data.clear();
+        mg_send(c2, s.data(), s.size());
+        pollUntil(&mgr2, 2000, [&] { return std::string::npos != t2.data.find("no variable 'temp2'"); });
+        check(std::string::npos != t2.data.find("\"changed\"\r\n+OK - Success.\r\n"),
+              "After a restart the persistent created variable has its value");
+        check(std::string::npos != t2.data.find("-OK - no variable 'temp2'"),
+              "After a restart the non-persistent created variable is gone");
+        mg_mgr_free(&mgr2);
+        pClose(uh);
+      }
+    }
+
+    // A users file that can not be read is refused
+    json badUsers          = ucfg;
+    badUsers["path-users"] = (udir / "missing.json").generic_string();
+    check(0 == pOpen(badUsers.dump().c_str(), (const char *) g_guid), "Refused: a users file that is missing");
+
+    std::error_code uec;
+    std::filesystem::remove_all(udir, uec);
   }
 
   // ---- Configurations that are refused ----

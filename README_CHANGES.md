@@ -7,6 +7,11 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Variables of the types `string` (with a size), `date` and `time`, the remote variable types of the MDF that were missing
+- Clients can create variables (persistent or not, of any type) and delete the ones they created; persistent created variables are saved with their definition and created again at start
+- Users: with `path-users`, clients log in as a user of a users file in the format of the VSCP server drivers (the daemon's file can be used). New rights `variable-read`, `variable-write` and `variable-create` decide who may read, write and create/delete. Logins with JSON, text commands or HTTP basic auth; `remotes` limit where a user may log in from
+- Text interface: `READ`, `CHANGE`, `WRITE`, `AUTO name,CHANGE,ON|OFF`, `AUTO name,TIMER,secs`, `CREATE`, `DELETE`, `LIST`, `MDF` on a TCP port of its own (`tcp`, with optional TLS) and over the websocket
+- Websocket: `login`, `create`, `delete` and `timer` (send variables at an interval) requests; `created`, `deleted` and `timer` messages; variables have the time of their last change (`changed`, `change-time`) and ISO times
 - Docs: link to the documentation at the top of the README
 - vscp library b77097bc: VSCP event dates read from JSON and XML were one month late, and the legacy JSON key `vscpObId` is read
 - Reports: a variable can be sent as a measurement event of the node, at an interval and/or when it changes (with a minimum interval), with the class (CLASS1.MEASUREMENT and X1-X4, MEASUREMENT64/32, the zone classes, CLASS1.DATA, CLASS2.MEASUREMENT_STR and MEASUREMENT_FLOAT), type, sensor index, unit, zone and coding (float, normalized, integer, string) set in the configuration, a max-age and a priority.

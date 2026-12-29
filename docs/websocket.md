@@ -23,9 +23,11 @@
 | `tls.certificate`, `tls.key` | PEM certificate and private key, required for `wss://`. | |
 | `tls.ca` | If set, clients must have a certificate signed by this CA (two-way TLS): a client without one is refused. | |
 
-Without a token anyone who can reach the port can read all variables and write the `"rw"` ones, so the default only listens on 127.0.0.1, and the driver logs a warning when it listens elsewhere without a token. A token sent in the URL can end up in proxy and browser logs; use `wss://` when it crosses a network.
+With a users file (`path-users`) clients log in, and the rights of the user decide what they may do: see [Users and rights](./users.md). A client logs in with the `login` request, or when it connects, with HTTP basic auth (`Authorization: Basic ...`; wrong user or password: 401). The token, if set, is still needed to connect.
 
-Clients send one JSON object per text message and get one JSON object back. `id` is optional and is returned in the response.
+Without users or a token anyone who can reach the port can read all variables and write the `"rw"` ones, so the default only listens on 127.0.0.1, and the driver logs a warning when it listens elsewhere without them. A token sent in the URL can end up in proxy and browser logs; use `wss://` when it crosses a network.
+
+Clients send one JSON object per text message and get one JSON object back. `id` is optional and is returned in the response. A message that does not start with `{` is taken as [text commands](./text.md) and gets a text answer.
 
 | Request | Response |
 |---------|----------|
@@ -35,6 +37,21 @@ Clients send one JSON object per text message and get one JSON object back. `id`
 | `{ "id" : 4, "cmd" : "mdf" }` | `{ "id" : 4, "ok" : true, "mdf" : "<?xml ..." }` |
 | `{ "id" : 5, "cmd" : "subscribe", "names" : [ "outdoor_temperature" ], "mode" : "change" }` | `{ "id" : 5, "ok" : true, "subscribed" : [ ... ], "mode" : "change", "variables" : [ ... ] }` |
 | `{ "id" : 6, "cmd" : "unsubscribe", "names" : [ "outdoor_temperature" ] }` | `{ "id" : 6, "ok" : true, "subscribed" : [ ... ], "mode" : "change" }` |
+| `{ "id" : 7, "cmd" : "login", "user" : "admin", "password" : "secret" }` | `{ "id" : 7, "ok" : true, "user" : "admin", "access" : "create" }` |
+| `{ "id" : 8, "cmd" : "timer", "names" : [ "outdoor_temperature" ], "interval" : 10 }` | `{ "id" : 8, "ok" : true, "timers" : { "outdoor_temperature" : 10 } }` |
+| `{ "id" : 9, "cmd" : "create", "name" : "message", "type" : "string", "size" : 32, "persistent" : true, "value" : "Hello" }` | `{ "id" : 9, "ok" : true, "variable" : { ... } }` |
+| `{ "id" : 10, "cmd" : "delete", "name" : "message" }` | `{ "id" : 10, "ok" : true }` |
+
+| Request | Right needed |
+|---------|--------------|
+| `login` | |
+| `list`, `get`, `mdf`, `subscribe`, `unsubscribe`, `timer` | `variable-read` |
+| `set` | `variable-write` |
+| `create`, `delete` | `variable-create` |
+
+Without users every client has read and write, but not create. A request the client has no right to gets `"ok" : false` and an `error` that names the right.
+
+`create` takes `name` (required), `type` (one of the [types](./variables.md), default `double`), `size` (bytes of a `string`, default 64), `persistent` (default `false`), `value` (the start value), `description` and `unit`. The variable is writable. `delete` deletes a variable that was created; the ones of the configuration can not be deleted. See [Variables created by clients](./variables.md#variables-created-by-clients).
 
 A variable is described as:
 
@@ -48,13 +65,16 @@ A variable is described as:
   "offset" : 4,
   "updates" : 3,
   "updated" : 1796162432,
+  "changed" : 1796162400,
+  "update-time" : "2026-12-01T08:00:32Z",
+  "change-time" : "2026-12-01T08:00:00Z",
   "unit" : "°C",
   "description" : "Set point",
   "aggregate" : { "variable" : "...", "function" : "mean", "period" : 3600 }
 }
 ```
 
-`updated` is the UTC time (seconds) of the last update, `null` if the variable has not been updated since the driver started; `updates` is the number of updates since then. `unit`, `description` and `aggregate` are only there when they are set. `value` is `true`/`false` for a `bool`, an exact integer for the integer types and a number for `float` and `double` (`null` for NaN or infinity).
+`updated` is the UTC time (seconds) of the last update, `null` if the variable has not been updated since the driver started; `updates` is the number of updates since then. `changed` is the time of the last update that changed the value. `update-time` and `change-time` are the same times as ISO 8601 text (UTC). A `string` also has `size` (bytes), and a variable created by a client has `"created" : true`. `unit`, `description` and `aggregate` are only there when they are set. `value` is `true`/`false` for a `bool`, an exact integer for the integer types, a number for `float` and `double` (`null` for NaN or infinity), text for a `string`, `"YYYY-MM-DD"` for a `date` and `"HH:MM:SS"` for a `time` (`""` when not set).
 
 Only variables with `"access" : "rw"` can be set; anything else gives `"ok" : false` and an `error` text (also for an unknown variable, a missing name or a value that is not valid for the type). `value` takes the same forms as `default` in the configuration and is converted to the type the same way. A set is an update like any other: aggregates of the variable get the value as a sample, and a persistent variable is saved with it.
 
@@ -72,6 +92,27 @@ Pushed messages have `event` and no `ok`, so a client can tell them from respons
 * `mode` is `"change"` (default): only updates that change the value are pushed; or `"update"`: every update is pushed, also when the value is the same (a sensor that reports the same temperature again). The mode is for the whole subscription of the client.
 * The response lists the subscription (`"*"` for all variables) and has the current state of the variables subscribed to, so the client needs no `get` first.
 * `unsubscribe` with names removes those; without names it ends the subscription. A client subscribed to all variables can only unsubscribe all.
+
+### Timer reports
+
+`timer` sends variables at an interval (seconds, max 86400) whether they change or not:
+
+```json
+{ "event" : "timer", "variable" : { "name" : "outdoor_temperature", "value" : 12.5, ... } }
+```
+
+Without `names`/`name` all variables are sent at the interval. `"interval" : 0` stops the reports of those names. Timer reports and subscriptions are independent of each other.
+
+### Created and deleted variables
+
+A client subscribed to all variables is told when variables are created and deleted:
+
+```json
+{ "event" : "created", "variable" : { ... } }
+{ "event" : "deleted", "name" : "message" }
+```
+
+A client that subscribed to a variable or has timer reports of it is also told when it is deleted.
 
 Subscriptions belong to the connection and end when it closes. Updates are pushed as they happen. If clients can not keep up, the oldest of the waiting updates are dropped (more than 10000 waiting) and a client with more than 4 MB of unsent data misses updates until it has caught up; a warning is logged when updates are dropped. A client that must not miss a value should `get` it again after reconnecting.
 

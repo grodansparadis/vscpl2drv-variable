@@ -1,7 +1,8 @@
 // wsserver.h
 //
-// Optional websocket interface of the variable driver: clients list, get
-// and set variables with JSON requests (see wsapi.h).
+// Optional client interfaces of the variable driver: a websocket (JSON
+// requests and text commands) and a TCP port (text commands), both served
+// by one thread (see wsapi.h for the requests).
 //
 // This file is part of the VSCP (https://www.vscp.org)
 //
@@ -32,6 +33,7 @@
 #ifndef VSCPL2DRV_VARIABLE_WSSERVER_H
 #define VSCPL2DRV_VARIABLE_WSSERVER_H
 
+#include "users.h"
 #include "varstore.h"
 #include "wsapi.h"
 
@@ -66,26 +68,56 @@ struct WsConfig {
   bool parse(const nlohmann::json &config, std::string &err);
 };
 
+/// The "tcp" block of the configuration: the text interface
+struct TcpConfig {
+  bool enable     = false;
+  std::string url = "tcp://127.0.0.1:8886"; ///< tcp:// or tls:// listen URL
+  std::string certificatePath;              ///< tls: PEM certificate
+  std::string keyPath;                      ///< tls: PEM private key
+  std::string caPath;                       ///< tls: CA, clients need a certificate signed by it
+
+  /*!
+    Read the "tcp" block of the configuration (if there is one)
+    @return false with err set if the block is invalid
+  */
+  bool parse(const nlohmann::json &config, std::string &err);
+};
+
 class WsServer {
 
 public:
-  /// A variable was updated: push it to subscribers. The driver calls this from the store's change listener.
-  void onUpdate(const Variable &var, bool changed);
-
   WsServer() = default;
   ~WsServer();
 
   WsServer(const WsServer &)            = delete;
   WsServer &operator=(const WsServer &) = delete;
 
+  /// A variable was updated: push it to subscribers. The driver calls this
+  /// from the store's change listener.
+  void onUpdate(const Variable &var, bool changed);
+
+  /// A variable was created or deleted: tell the clients. The driver calls
+  /// this from the store's structure listener.
+  void onStructure(const Variable &var, bool created);
+
   /*!
     Start listening (in a thread of its own)
-    @param cfg The configuration
+    @param ws The websocket configuration (not started unless enabled)
+    @param tcp The text interface configuration (not started unless enabled)
+    @param users The users clients log in as (nullptr or empty: no login).
+      Must stay valid until stop().
     @param store The variables served
     @param err Set to a description on failure
     @return true if the server listens
   */
-  bool start(const WsConfig &cfg, VariableStore *store, std::string &err);
+  bool start(const WsConfig &ws, const TcpConfig &tcp, const UserList *users, VariableStore *store,
+             std::string &err);
+
+  /// The websocket only, without users (as the first version)
+  bool start(const WsConfig &ws, VariableStore *store, std::string &err)
+  {
+    return start(ws, TcpConfig(), nullptr, store, err);
+  }
 
   /// Stop the server and close all connections
   void stop();
@@ -93,43 +125,62 @@ public:
   bool isRunning() const { return nullptr != m_mgr; }
 
 private:
-  /// An update waiting to be pushed to subscribers
+  /// A message waiting to be pushed: "update", "created" or "deleted"
   struct PendingUpdate {
-    std::string name;
-    nlohmann::json variable;
+    std::string event;
+    Variable variable;
     bool changed;
   };
 
-  static void eventHandler(struct mg_connection *c, int ev, void *ev_data);
-  bool authorized(void *hm) const;
+  /// One connected client
+  struct Client {
+    ClientSession session;
+    bool tcp = false;        ///< Text interface (else websocket)
+    std::string lineBuffer;  ///< Text interface: received, not yet a whole line
+    uint8_t ip[16] = { 0 };
+    bool ip6 = false;
+  };
+
+  static void wsEventHandler(struct mg_connection *c, int ev, void *ev_data);
+  static void tcpEventHandler(struct mg_connection *c, int ev, void *ev_data);
+  bool tokenOk(void *hm) const;
+  bool tlsSetup(struct mg_connection *c, bool tcp);
   void run();
 
-  /// Store listener (any thread): queue the update and wake the server
+  ApiContext context(const Client &client) const;
+  void send(struct mg_connection *c, const Client &client, const std::string &msg);
+  void handleMessage(struct mg_connection *c, Client &client, const std::string &request);
+  void handleTcpData(struct mg_connection *c, Client &client);
 
-  /// Server thread: push queued updates to the subscribed clients
+  /// Server thread: push queued messages to the clients
   void deliverUpdates();
-
-  /// Server thread: recount subscribed sessions
+  /// Server thread: send the timer reports that are due
+  void deliverTimers();
+  /// Server thread: recount subscribed clients
   void countSubscribers();
 
-  // Subscriptions per connection id (server thread only)
-  std::map<unsigned long, WsSession> m_sessions;
+  // The clients by connection id (server thread only)
+  std::map<unsigned long, Client> m_clients;
   std::atomic<size_t> m_subscribers{ 0 };
 
   std::mutex m_pendingMutex;
   std::deque<PendingUpdate> m_pending;
-  uint64_t m_dropped        = 0; ///< Updates dropped since the last warning
-  unsigned long m_listenerId = 0;
+  uint64_t m_dropped = 0; ///< Updates dropped since the last warning
 
+  unsigned long m_wakeupId = 0; ///< A listener that wakes the server
   WsConfig m_cfg;
-  VariableStore *m_store = nullptr;
-  struct mg_mgr *m_mgr   = nullptr;
+  TcpConfig m_tcpCfg;
+  const UserList *m_users = nullptr;
+  VariableStore *m_store  = nullptr;
+  struct mg_mgr *m_mgr    = nullptr;
   std::thread m_thread;
   std::atomic<bool> m_quit{ false };
-
   std::string m_certPem;
   std::string m_keyPem;
   std::string m_caPem;
+  std::string m_tcpCertPem;
+  std::string m_tcpKeyPem;
+  std::string m_tcpCaPem;
 };
 
 } // namespace vscpvar

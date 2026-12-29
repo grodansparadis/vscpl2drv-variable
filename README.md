@@ -28,6 +28,9 @@ A VSCP Level II driver that keeps VSCP measurements in **variables**. It brings 
 * A variable can be **reported** as a measurement event of this node, at an interval or when it changes, with the class, type, sensor index, unit and coding you choose: as if a sensor of the node measured it.
 * The node answers *who is there*, *get event interest* and *get decision matrix info*, and sends a Level II heartbeat.
 * An optional **websocket interface** (`ws://` or `wss://`, with an optional token) lets a web page or a script list the variables, fetch a value, write the writable ones and subscribe to get updates pushed as they happen, with JSON messages: `{ "cmd" : "get", "name" : "outdoor_temperature" }`, `{ "cmd" : "set", "name" : "setpoint", "value" : 22 }`, `{ "cmd" : "subscribe", "names" : [ "outdoor_temperature" ] }`.
+* A **text interface** on a TCP port (`tcp://` or `tls://`) and over the websocket, with commands in the style of the VSCP tcp/ip interface: `READ name`, `CHANGE name` (when it last changed), `WRITE name,value`, `AUTO name,CHANGE,ON` (send on change), `AUTO name,TIMER,10` (send every 10 s), `CREATE name,yes,string,32` and `DELETE name`.
+* **Users**: clients log in as users of the daemon's users file (the format of the VSCP server drivers), and rights decide who may read, write, and create or delete variables.
+* Variables can be `bool`, 8 to 64-bit integers, `float`, `double`, `string`, `date` or `time`, the remote variable types of the MDF. Clients can create variables, persistent or not, while the driver runs.
 
 ## Example
 

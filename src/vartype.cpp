@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -54,6 +55,8 @@ parseVarType(const std::string &name, VarType &type)
     { "int64", VarType::Int64 },     { "uint64_t", VarType::UInt64 }, { "uint64", VarType::UInt64 },
     { "float", VarType::Float },     { "float32", VarType::Float },   { "double", VarType::Double },
     { "float64", VarType::Double },
+    { "string", VarType::String },   { "str", VarType::String },      { "text", VarType::String },
+    { "date", VarType::Date },       { "time", VarType::Time },
   };
 
   std::string lower = name;
@@ -93,6 +96,12 @@ varTypeName(VarType type)
       return "float";
     case VarType::Double:
       return "double";
+    case VarType::String:
+      return "string";
+    case VarType::Date:
+      return "date";
+    case VarType::Time:
+      return "time";
   }
   return "double";
 }
@@ -116,6 +125,12 @@ varTypeSize(VarType type)
     case VarType::UInt64:
     case VarType::Double:
       return 8;
+    case VarType::String:
+      return 0;
+    case VarType::Date:
+      return 4;
+    case VarType::Time:
+      return 3;
   }
   return 8;
 }
@@ -124,6 +139,87 @@ bool
 varTypeIsFloat(VarType type)
 {
   return (VarType::Float == type) || (VarType::Double == type);
+}
+
+bool
+varTypeIsNumeric(VarType type)
+{
+  return (VarType::String != type) && (VarType::Date != type) && (VarType::Time != type);
+}
+
+// Days in a month (year for February)
+static int
+daysInMonth(int year, int month)
+{
+  static const int days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+  if (2 == month) {
+    bool leap = ((0 == year % 4) && (0 != year % 100)) || (0 == year % 400);
+    return leap ? 29 : 28;
+  }
+  return days[month - 1];
+}
+
+// Read 'digits' decimal digits (exactly) from str at pos
+static bool
+readDigits(const std::string &str, size_t &pos, size_t digits, int &value)
+{
+  if (pos + digits > str.size()) {
+    return false;
+  }
+  value = 0;
+  for (size_t i = 0; i < digits; i++) {
+    char c = str[pos + i];
+    if ((c < '0') || (c > '9')) {
+      return false;
+    }
+    value = value * 10 + (c - '0');
+  }
+  pos += digits;
+  return true;
+}
+
+// "YYYY-MM-DD" (year 1-5 digits, 0-65535)
+static bool
+parseDate(const std::string &str, int &year, int &month, int &day)
+{
+  size_t dash = str.find('-');
+  if ((std::string::npos == dash) || (0 == dash) || (dash > 5)) {
+    return false;
+  }
+  size_t pos = 0;
+  if (!readDigits(str, pos, dash, year) || ('-' != str[pos++])) {
+    return false;
+  }
+  if (!readDigits(str, pos, 2, month) || (pos >= str.size()) || ('-' != str[pos++])) {
+    return false;
+  }
+  if (!readDigits(str, pos, 2, day) || (pos != str.size())) {
+    return false;
+  }
+  if ((year > 0xffff) || (month < 1) || (month > 12) || (day < 1) || (day > daysInMonth(year, month))) {
+    return false;
+  }
+  return true;
+}
+
+// "HH:MM:SS" or "HH:MM"
+static bool
+parseTime(const std::string &str, int &hour, int &minute, int &second)
+{
+  size_t pos = 0;
+  second     = 0;
+  if (!readDigits(str, pos, 2, hour) || (pos >= str.size()) || (':' != str[pos++])) {
+    return false;
+  }
+  if (!readDigits(str, pos, 2, minute)) {
+    return false;
+  }
+  if (pos < str.size()) {
+    if ((':' != str[pos++]) || !readDigits(str, pos, 2, second) || (pos != str.size())) {
+      return false;
+    }
+  }
+  return (hour <= 23) && (minute <= 59) && (second <= 59);
 }
 
 static bool
@@ -180,30 +276,48 @@ unsignedMax(VarType type)
   }
 }
 
-VarValue::VarValue(VarType type)
+VarValue::VarValue(VarType type, size_t stringSize)
   : m_type(type)
 {
-  memset(m_bytes, 0, sizeof(m_bytes));
+  m_size = (VarType::String == type) ? std::clamp<size_t>(stringSize, 1, STRING_MAX_SIZE) : varTypeSize(type);
+  memset(m_small, 0, sizeof(m_small));
+  if (VarType::String == type) {
+    m_text.assign(m_size, 0);
+  }
+}
+
+bool
+VarValue::setText(const std::string &text)
+{
+  if ((VarType::String != m_type) || (text.size() > m_size) || (std::string::npos != text.find('\0'))) {
+    return false;
+  }
+  std::fill(m_text.begin(), m_text.end(), 0);
+  std::copy(text.begin(), text.end(), m_text.begin());
+  return true;
 }
 
 void
 VarValue::setByte(size_t offset, uint8_t value)
 {
   if (offset < size()) {
-    m_bytes[offset] = value;
+    buf()[offset] = value;
   }
   // A bool is a single bit (bit 0)
   if (VarType::Bool == m_type) {
-    m_bytes[0] = m_bytes[0] ? 1 : 0;
+    buf()[0] = buf()[0] ? 1 : 0;
   }
 }
 
 void
 VarValue::storeUnsigned(uint64_t raw)
 {
+  if (!isNumeric()) {
+    return;
+  }
   size_t n = size();
   for (size_t i = 0; i < n; i++) {
-    m_bytes[n - 1 - i] = static_cast<uint8_t>(raw & 0xff);
+    buf()[n - 1 - i] = static_cast<uint8_t>(raw & 0xff);
     raw >>= 8;
   }
 }
@@ -211,9 +325,12 @@ VarValue::storeUnsigned(uint64_t raw)
 uint64_t
 VarValue::loadUnsigned() const
 {
+  if (!isNumeric()) {
+    return 0;
+  }
   uint64_t raw = 0;
   for (size_t i = 0; i < size(); i++) {
-    raw = (raw << 8) | m_bytes[i];
+    raw = (raw << 8) | buf()[i];
   }
   return raw;
 }
@@ -221,12 +338,19 @@ VarValue::loadUnsigned() const
 void
 VarValue::setInt64(int64_t value)
 {
+  if (VarType::String == m_type) {
+    setText(std::to_string(value));
+    return;
+  }
+  if (!isNumeric()) {
+    return;
+  }
   if (varTypeIsFloat(m_type)) {
     setDouble(static_cast<double>(value));
     return;
   }
   if (VarType::Bool == m_type) {
-    m_bytes[0] = value ? 1 : 0;
+    buf()[0] = value ? 1 : 0;
     return;
   }
   if (isSigned(m_type)) {
@@ -242,12 +366,19 @@ VarValue::setInt64(int64_t value)
 void
 VarValue::setUInt64(uint64_t value)
 {
+  if (VarType::String == m_type) {
+    setText(std::to_string(value));
+    return;
+  }
+  if (!isNumeric()) {
+    return;
+  }
   if (varTypeIsFloat(m_type)) {
     setDouble(static_cast<double>(value));
     return;
   }
   if (VarType::Bool == m_type) {
-    m_bytes[0] = value ? 1 : 0;
+    buf()[0] = value ? 1 : 0;
     return;
   }
   if (isSigned(m_type)) {
@@ -266,10 +397,20 @@ VarValue::setDouble(double value)
     return false;
   }
 
+  if (VarType::String == m_type) {
+    std::ostringstream ss;
+    ss.precision(15);
+    ss << value;
+    return setText(ss.str());
+  }
+  if (!isNumeric()) {
+    return false;
+  }
+
   switch (m_type) {
 
     case VarType::Bool:
-      m_bytes[0] = (0.0 != value) ? 1 : 0;
+      buf()[0] = (0.0 != value) ? 1 : 0;
       return true;
 
     case VarType::Float: {
@@ -324,7 +465,7 @@ VarValue::toInt64() const
 {
   switch (m_type) {
     case VarType::Bool:
-      return m_bytes[0] ? 1 : 0;
+      return buf()[0] ? 1 : 0;
     case VarType::Int8:
       return static_cast<int8_t>(loadUnsigned());
     case VarType::Int16:
@@ -357,6 +498,10 @@ VarValue::toInt64() const
       }
       return static_cast<int64_t>(std::llround(d));
     }
+    case VarType::String:
+    case VarType::Date:
+    case VarType::Time:
+      return 0;
   }
   return 0;
 }
@@ -369,7 +514,7 @@ VarValue::toUInt64() const
     return (v < 0) ? 0 : static_cast<uint64_t>(v);
   }
   if (VarType::Bool == m_type) {
-    return m_bytes[0] ? 1 : 0;
+    return buf()[0] ? 1 : 0;
   }
   return loadUnsigned();
 }
@@ -377,6 +522,9 @@ VarValue::toUInt64() const
 bool
 VarValue::toBool() const
 {
+  if (!isNumeric()) {
+    return std::any_of(buf(), buf() + m_size, [](uint8_t b) { return 0 != b; });
+  }
   if (varTypeIsFloat(m_type)) {
     return 0.0 != toDouble();
   }
@@ -409,6 +557,49 @@ VarValue::toDouble() const
 bool
 VarValue::setJson(const nlohmann::json &j)
 {
+  if (VarType::String == m_type) {
+    if (j.is_string()) {
+      return setText(j.get<std::string>());
+    }
+    if (j.is_boolean()) {
+      return setText(j.get<bool>() ? "true" : "false");
+    }
+    if (j.is_number()) {
+      return setText(j.dump());
+    }
+    return false;
+  }
+
+  if ((VarType::Date == m_type) || (VarType::Time == m_type)) {
+    if (!j.is_string()) {
+      return false;
+    }
+    std::string str = j.get<std::string>();
+    if (str.empty()) {
+      std::fill(buf(), buf() + m_size, 0);
+      return true;
+    }
+    int a, b, c;
+    if (VarType::Date == m_type) {
+      if (!parseDate(str, a, b, c)) {
+        return false;
+      }
+      m_small[0] = static_cast<uint8_t>((a >> 8) & 0xff);
+      m_small[1] = static_cast<uint8_t>(a & 0xff);
+      m_small[2] = static_cast<uint8_t>(b);
+      m_small[3] = static_cast<uint8_t>(c);
+    }
+    else {
+      if (!parseTime(str, a, b, c)) {
+        return false;
+      }
+      m_small[0] = static_cast<uint8_t>(a);
+      m_small[1] = static_cast<uint8_t>(b);
+      m_small[2] = static_cast<uint8_t>(c);
+    }
+    return true;
+  }
+
   if (j.is_boolean()) {
     setInt64(j.get<bool>() ? 1 : 0);
     return true;
@@ -493,6 +684,9 @@ VarValue::setJson(const nlohmann::json &j)
 nlohmann::json
 VarValue::toJson() const
 {
+  if (!isNumeric()) {
+    return toString();
+  }
   if (VarType::Bool == m_type) {
     return toBool();
   }
@@ -512,6 +706,24 @@ VarValue::toJson() const
 std::string
 VarValue::toString() const
 {
+  if (VarType::String == m_type) {
+    auto end = std::find(m_text.begin(), m_text.end(), 0);
+    return std::string(m_text.begin(), end);
+  }
+  if ((VarType::Date == m_type) || (VarType::Time == m_type)) {
+    if (!toBool()) {
+      return ""; // All zero: not set
+    }
+    char text[16];
+    if (VarType::Date == m_type) {
+      snprintf(text, sizeof(text), "%04u-%02u-%02u", (static_cast<unsigned>(m_small[0]) << 8) | m_small[1],
+               m_small[2], m_small[3]);
+    }
+    else {
+      snprintf(text, sizeof(text), "%02u:%02u:%02u", m_small[0], m_small[1], m_small[2]);
+    }
+    return text;
+  }
   if (VarType::Bool == m_type) {
     return toBool() ? "true" : "false";
   }
@@ -530,7 +742,7 @@ VarValue::toString() const
 bool
 VarValue::operator==(const VarValue &other) const
 {
-  return (m_type == other.m_type) && (0 == memcmp(m_bytes, other.m_bytes, size()));
+  return (m_type == other.m_type) && (m_size == other.m_size) && (0 == memcmp(buf(), other.buf(), m_size));
 }
 
 } // namespace vscpvar

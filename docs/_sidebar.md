@@ -6,6 +6,8 @@
 * [Reports](./reports.md)
 * [The node: registers and MDF](./node.md)
 * [Websocket interface](./websocket.md)
+* [Text interface](./text.md)
+* [Users and rights](./users.md)
 * [FAQ](./faq.md)
 * [Useful links](./links.md)
 * [Document History](./history.md)

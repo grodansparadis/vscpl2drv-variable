@@ -8,11 +8,21 @@
   "mdf-url": "",
   "mdf-path": "",
   "register-base": 0,
+  "path-users": "",
   "websocket": {
     "enable": false,
     "url": "ws://127.0.0.1:8885",
     "path": "/variables",
     "token": "",
+    "tls": {
+      "certificate": "/usr/local/etc/vscp/certs/cert.pem",
+      "key": "/usr/local/etc/vscp/certs/key.pem",
+      "ca": ""
+    }
+  },
+  "tcp": {
+    "enable": false,
+    "url": "tcp://127.0.0.1:8886",
     "tls": {
       "certificate": "/usr/local/etc/vscp/certs/cert.pem",
       "key": "/usr/local/etc/vscp/certs/key.pem",

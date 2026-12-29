@@ -43,7 +43,9 @@ Several instances can run at once, each with its own configuration, GUID and per
   "manufacturer-id" : 0,
   "sub-device-id" : 0,
   "register-base" : 0,
+  "path-users" : "/etc/vscp/users.json",
   "websocket" : { ... },
+  "tcp" : { ... },
   "variables" : [ ... ],
   "logging" : { ... }
 }
@@ -63,7 +65,9 @@ Several instances can run at once, each with its own configuration, GUID and per
 | `sub-device-id` | Manufacturer sub device id (standard registers 0x8D-0x90). | `0` |
 | `register-base` | Register address of the first variable that has no `offset`. A number or a string (`"0x1000"`). | `0` |
 | `variables` | The variables, see below. | none |
-| `websocket` | The optional websocket interface, see *Websocket interface*. | off |
+| `path-users` | Users file of the websocket and text interfaces, in the format of the VSCP server drivers (the same file can be used). With users, clients must log in, and what they may do is set by the user's rights, see [Users and rights](./users.md). Empty: no login. | empty |
+| `websocket` | The optional websocket interface, see [Websocket interface](./websocket.md). | off |
+| `tcp` | The optional text interface on a TCP port, see [Text interface](./text.md). | off |
 
 The default `persistence-path` is */var/lib/vscp/vscpl2drv-variable/variables.json* on Linux, */usr/local/var/lib/vscp/vscpl2drv-variable/variables.json* on macOS and *C:/ProgramData/vscp/vscpl2drv-variable/variables.json* on Windows.
 

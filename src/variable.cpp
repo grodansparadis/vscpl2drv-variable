@@ -258,7 +258,14 @@ CVariableDrv::open(const std::string &config, const uint8_t *pguid)
         continue;
       }
       reportState r;
-      r.name = jv.value("name", "");
+      r.name   = jv.value("name", "");
+      auto var = m_store.get(r.name);
+      if (var && !var->value.isNumeric()) {
+        spdlog::critical("Variable '{}': a {} variable can not be reported as a measurement", r.name,
+                         vscpvar::varTypeName(var->value.type()));
+        releaseLogger();
+        return VSCP_ERROR_PARAMETER;
+      }
       if (!parseReport(jv["report"], r.cfg, err)) {
         spdlog::critical("Variable '{}': report: {}", r.name, err);
         releaseLogger();
@@ -317,22 +324,39 @@ CVariableDrv::open(const std::string &config, const uint8_t *pguid)
 
   m_bStoreReady = true;
   m_store.setChangeListener([this](const vscpvar::Variable &var, bool changed) { onChange(var, changed); });
+  m_store.setStructureListener([this](const vscpvar::Variable &var, bool created) {
+    if (m_bWsRunning) {
+      m_ws.onStructure(var, created);
+    }
+    if (var.persistent) {
+      m_bSaveSoon = true; // The worker saves (the store lock is held here)
+    }
+  });
 
-  // Optional websocket interface
-  if (!m_wsConfig.parse(m_config, err)) {
-    spdlog::critical("{}", err);
+  auto failInterfaces = [this](int rv) {
     m_store.setChangeListener(nullptr);
+    m_store.setStructureListener(nullptr);
     m_bStoreReady = false;
     releaseLogger();
-    return VSCP_ERROR_PARAMETER;
+    return rv;
+  };
+
+  // Optional websocket and text interfaces
+  if (!m_wsConfig.parse(m_config, err) || !m_tcpConfig.parse(m_config, err)) {
+    spdlog::critical("{}", err);
+    return failInterfaces(VSCP_ERROR_PARAMETER);
   }
-  if (m_wsConfig.enable) {
-    if (!m_ws.start(m_wsConfig, &m_store, err)) {
-      spdlog::critical("Websocket interface: {}", err);
-      m_store.setChangeListener(nullptr);
-      m_bStoreReady = false;
-      releaseLogger();
-      return VSCP_ERROR_INIT_FAIL;
+  if (!m_pathUsers.empty()) {
+    if (!m_users.load(m_pathUsers, err)) {
+      spdlog::critical("Users: {}", err);
+      return failInterfaces(VSCP_ERROR_PARAMETER);
+    }
+    spdlog::info("Read {} users from {}", m_users.size(), m_pathUsers);
+  }
+  if (m_wsConfig.enable || m_tcpConfig.enable) {
+    if (!m_ws.start(m_wsConfig, m_tcpConfig, &m_users, &m_store, err)) {
+      spdlog::critical("Websocket/text interface: {}", err);
+      return failInterfaces(VSCP_ERROR_INIT_FAIL);
     }
     m_bWsRunning = true;
   }
@@ -351,6 +375,7 @@ CVariableDrv::open(const std::string &config, const uint8_t *pguid)
     m_bWsRunning = false;
     m_ws.stop();
     m_store.setChangeListener(nullptr);
+    m_store.setStructureListener(nullptr);
     m_bStoreReady = false;
     releaseLogger();
     return VSCP_ERROR_INIT_FAIL;
@@ -380,6 +405,7 @@ CVariableDrv::close(void)
   m_bWsRunning = false;
   m_ws.stop();
   m_store.setChangeListener(nullptr);
+  m_store.setStructureListener(nullptr);
 
   if (m_bStoreReady) {
     savePersistent();
@@ -474,6 +500,17 @@ CVariableDrv::loadConfig(const std::string &config)
       return VSCP_ERROR_PARAMETER;
     }
     m_persistencePath = j["persistence-path"].get<std::string>();
+  }
+
+  // Users of the websocket and text interfaces (the users file of the VSCP
+  // server drivers can be used)
+  m_pathUsers.clear();
+  if (j.contains("path-users")) {
+    if (!j["path-users"].is_string()) {
+      spdlog::critical("ReadConfig: 'path-users' must be the path of a users file (\"\" for no login).");
+      return VSCP_ERROR_PARAMETER;
+    }
+    m_pathUsers = j["path-users"].get<std::string>();
   }
   if (j.contains("save-interval") && !parseSeconds(j["save-interval"], m_saveInterval)) {
     spdlog::critical("ReadConfig: 'save-interval' must be a time like \"10m\" or seconds (0: only at close).");
@@ -727,6 +764,10 @@ CVariableDrv::doPeriodicWork(void)
   }
   if ((m_saveInterval > 0) && ((now - m_lastSave) >= m_saveInterval)) {
     m_lastSave = now;
+    savePersistent();
+  }
+  else if (m_bSaveSoon.exchange(false)) {
+    // A persistent variable was created or deleted
     savePersistent();
   }
 }
