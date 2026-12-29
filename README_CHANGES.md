@@ -7,6 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Packages: the Raspberry Pi (arm64, armhf) packages have their Depends (`libc6 (>= 2.34)`, `libgcc-s1`, `libstdc++6 (>= 12)`). The packages of 2026.12.8 had none, so apt could install them on systems the driver does not run on (Debian bullseye); the CI checks the glibc version against the library
 - CI: pushing a version tag makes the release: the tag is checked against `src/version.h` and README_CHANGES.md, the packages of all platforms are built, and the release is published with its changes, the packages, their SHA256SUMS and the PDF manual (`.github/workflows/release.yml`; run by hand it is a dry run)
 
 ## v2026.12.8 - 2026-12-29

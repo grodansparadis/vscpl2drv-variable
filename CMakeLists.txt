@@ -273,7 +273,18 @@ else()
   set(CPACK_GENERATOR "DEB;TGZ")
   set(CPACK_SET_DESTDIR ON)
   set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
-  set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+  if(CMAKE_CROSSCOMPILING)
+    # dpkg-shlibdeps can not read the libraries of another architecture, and
+    # a cross-built package would then have no Depends at all. The Raspberry
+    # Pi builds (Debian bookworm, GCC 12) need these; the CI checks the glibc
+    # version against the library. -DCPACK_DEBIAN_PACKAGE_DEPENDS=... overrides.
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
+    if(NOT CPACK_DEBIAN_PACKAGE_DEPENDS)
+      set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6 (>= 2.34), libgcc-s1 (>= 3.0), libstdc++6 (>= 12)")
+    endif()
+  else()
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+  endif()
   set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
   set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 endif()

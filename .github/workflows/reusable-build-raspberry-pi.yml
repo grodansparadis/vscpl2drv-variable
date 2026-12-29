@@ -81,6 +81,23 @@ jobs:
       - name: Package
         run: cpack --config build/CPackConfig.cmake -G DEB -C Release -B build/packages
 
+      # The Depends of a cross-built package are set in CMakeLists.txt, not
+      # found by dpkg-shlibdeps: the glibc it names must be what the library needs
+      - name: Check the dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(ls build/packages/*.deb)
+          depends=$(dpkg-deb -f "$deb" Depends)
+          echo "Depends: $depends"
+          need=$(${{ inputs.triplet }}-objdump -T build/libvscpl2drv-variable.so | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+          have=$(printf '%s' "$depends" | sed -n 's/.*libc6 (>= \([0-9.]*\)).*/\1/p')
+          echo "The library needs glibc $need; the package asks for $have"
+          if [ -z "$have" ] || dpkg --compare-versions "$need" gt "$have"; then
+            echo "::error file=CMakeLists.txt::The library needs glibc $need: raise libc6 in CPACK_DEBIAN_PACKAGE_DEPENDS"
+            exit 1
+          fi
+
       - name: Write SHA256SUMS
         id: sha256sums
         continue-on-error: true
