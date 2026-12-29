@@ -8,7 +8,9 @@ on:
   workflow_call: # From release.yml
 
 concurrency:
-  group: build-raspberry-pi-armhf-${{ github.ref }}
+  # github.workflow is the caller's name when release.yml calls this one, so
+  # the release's builds and the push builds do not cancel each other
+  group: build-raspberry-pi-armhf-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
