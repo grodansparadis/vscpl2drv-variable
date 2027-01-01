@@ -309,4 +309,4 @@ The VSCP specification (register model and remote variables): <https://grodanspa
 
 # COPYRIGHT
 
-Copyright 2000-2026 Åke Hedman, Grodans Paradis AB. See the LICENSE file of the driver.
+Copyright 2000-2027 Åke Hedman, Grodans Paradis AB. See the LICENSE file of the driver.
